@@ -9,11 +9,13 @@ const classifyQuestionType = (message = "", findings = []) => {
   const q = String(message || "").toLowerCase();
 
   if (/(executive summary|organization summary|business overview|overall company performance|management overview|summary of my organization)/i.test(q)) return "EXECUTIVE_SUMMARY";
-  if (/(best employee|top performing employee|highest performing employee|who is the best employee|top performer)/i.test(q)) return "RANKING";
+  if (/(best employee|top performing employee|highest performing employee|who is the best employee|top performer|hard[- ]working|hardest[- ]working|most dedicated|best worker)/i.test(q)) return "RANKING";
   if (/(compare.*(sales|employee).*performance|sales.*vs.*employee|employee.*vs.*sales|compare sales and employee performance|vs\s+employee|versus\s+employee)/i.test(q)) return "COMPARISON";
   if (/(why.*(performance|changing|declining|improved|shifted)|trend|over time|why is.*performing)/i.test(q)) return "WHY_ANALYSIS";
   if (/(biggest business risks|key risks|risk assessment|business risks|risk)/i.test(q)) return "RISK_ANALYSIS";
   if (/(what is the total revenue|what are the total expenses|what is the average employee performance|how many employees|what is the average|how many .* employees|what is the .* revenue|what are the .* expenses)/i.test(q)) return "DIRECT_LOOKUP";
+  if (/(how many|count|number of)/i.test(q) && /(attrition\s*=\s*(yes|true)|marked as attrition)/i.test(q)) return "DIRECT_LOOKUP";
+  if (/(how many|count|number of|total|sum)/i.test(q) && /\b(lead|leads)\b/i.test(q)) return "DIRECT_LOOKUP";
   if (/(which department has the highest|highest attrition|lowest efficiency|which .* department|department.*highest)/i.test(q)) return "DEPARTMENT_ANALYSIS";
   if (/(which campaign performed best|best campaign|campaign.*best|which campaign)/i.test(q)) return "MARKETING_ANALYSIS";
   if (/(what is the total revenue|average employee performance|total expenses|highest sales|target attainment|sales and employee performance)/i.test(q)) return "DIRECT_LOOKUP";
@@ -51,12 +53,48 @@ const getEmployeeMetrics = (context = {}) => {
 
 const asCurrency = (value) => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 }).format(Number(value || 0));
 
-const makeDirectLookupAnswer = (message, findings = [], context = {}) => {
+const makeDirectLookupAnswer = (message, findings = [], context = {}, queryPlan = {}) => {
   const q = String(message || "").toLowerCase();
   const hr = findings.find((f) => f?.agent === "HR Agent")?.data || {};
   const sales = findings.find((f) => f?.agent === "Sales Agent")?.data || {};
   const finance = findings.find((f) => f?.agent === "Finance Agent")?.data || {};
   const marketing = findings.find((f) => f?.agent === "Marketing Agent")?.data || {};
+
+  if (queryPlan?.operation === "monthly_target_achievement") {
+    const monthly = findings.find((finding) => finding?.agent === "Sales Agent")?.data || {};
+    const winner = monthly.highestMonth;
+    if (!winner) {
+      return {
+        answer: `I can't determine the month with the highest sales target achievement because no valid month has both revenue and a positive target.`,
+        insights: ["Monthly target achievement is unavailable from the valid sales records."],
+        recommendations: [],
+      };
+    }
+
+    return {
+      answer: `**${winner.month}** had the highest sales target achievement at **${winner.achievementPct}%**.\n\n- Revenue: ${asCurrency(winner.revenue)}\n- Target: ${asCurrency(winner.target)}\n- Calculation: monthly revenue / monthly target * 100\n\nThe calculation uses each distinct target value once per department and month to avoid double-counting repeated transaction-level targets.`,
+      insights: [`${winner.month} had the highest verified sales target achievement at ${winner.achievementPct}%.`],
+      recommendations: [],
+    };
+  }
+
+  if (queryPlan?.operation === "conditional_count" && /\b(lead|leads)\b/i.test(q)) {
+    const marketingResult = findings.find((finding) => finding?.agent === "Marketing Agent");
+    const data = marketingResult?.data || {};
+    if (data.leadCount === undefined) {
+      return {
+        answer: `I can't determine the total leads because the active marketing records do not contain a valid leads field.`,
+        insights: ["The requested leads metric is unavailable in the active marketing dataset."],
+        recommendations: [],
+      };
+    }
+    return {
+      answer: `**${data.leadCount} leads** were generated across the valid marketing records.\n\nCalculation: sum of the valid record-level ` +
+        "`leads` values. Missing or invalid lead values were excluded.",
+      insights: [`The verified marketing lead count is ${data.leadCount}.`],
+      recommendations: [],
+    };
+  }
 
   if (/average employee performance|employee performance/i.test(q)) {
     const avg = hr.averagePerformanceRating ?? getEmployeeMetrics(context).averagePerformance;
@@ -103,6 +141,41 @@ const makeDirectLookupAnswer = (message, findings = [], context = {}) => {
     };
   }
 
+  if (/\bhow many\b|\bcount\b|\bnumber of\b/i.test(q) && /\b(attrition\s*=\s*(yes|true)|marked as attrition)\b/i.test(q) && hr.attritionCount !== undefined) {
+    return {
+      answer: `**${hr.attritionCount} HR records** are marked as attrition = Yes, out of ${hr.totalEmployees} employee records.`,
+      insights: [`The deterministic conditional count is ${hr.attritionCount} attrition = Yes records.`],
+      recommendations: [],
+    };
+  }
+
+  if (/\b(attrition|turnover|retention)\b/i.test(q) && hr.companyAttritionRate !== undefined) {
+    return {
+      answer: `**Attrition rate:** ${hr.companyAttritionRate}% across ${hr.totalEmployees ?? "the available"} employee records.\n\nThis is the share of active employee records marked as attrition; it is not a forecast of future turnover.`,
+      insights: [`Company-wide attrition is ${hr.companyAttritionRate}%.`],
+      recommendations: [],
+    };
+  }
+
+
+  if (/\b(target attainment|attainment|quota)\b/i.test(q) && sales.targetAttainmentPct !== undefined) {
+    const value = sales.targetAttainmentPct === null ? "unavailable because the target denominator is zero" : `${sales.targetAttainmentPct}%`;
+    return {
+      answer: `**Target attainment:** ${value}.\n\nThe calculation is total recorded revenue divided by total recorded target for the active sales records.`,
+      insights: [`Sales target attainment is ${value}.`],
+      recommendations: [],
+    };
+  }
+
+  if (/\b(profit margin|margin)\b/i.test(q) && finance.profitMarginPct !== undefined) {
+    const value = finance.profitMarginPct === null ? "unavailable because total revenue is zero" : `${finance.profitMarginPct}%`;
+    return {
+      answer: `**Profit margin:** ${value}.\n\nThe calculation is total net profit divided by total recorded finance revenue.`,
+      insights: [`Profit margin is ${value}.`],
+      recommendations: [],
+    };
+  }
+
   if (/which campaign performed best|best campaign|campaign/i.test(q)) {
     const topCampaign = marketing.topCampaign || marketing.metrics?.topCampaign || null;
     if (topCampaign) {
@@ -121,7 +194,65 @@ const makeDirectLookupAnswer = (message, findings = [], context = {}) => {
   };
 };
 
-const makeRankingAnswer = (context = {}, findings = []) => {
+const makeRankingAnswer = (context = {}, findings = [], queryPlan = {}) => {
+  const specialist = findings.find((finding) => finding?.agent !== "Data Analyst Agent" && finding?.data);
+  const data = specialist?.data || {};
+  if (queryPlan.operation === "employee_ranking" && specialist?.intent === "hr_subjective_employee_ranking") {
+    if (!data.proxyAvailable) {
+      return {
+        answer: "I cannot identify the hardest-working employee because the active dataset does not contain a suitable defined productivity or performance indicator.",
+        insights: ["The subjective employee ranking is unsupported by the available fields."],
+        recommendations: [],
+      };
+    }
+    if (data.selected && data.metric && data.grouping) {
+      const rows = data.byChannel || data.departments || [];
+      const valueKey = data.metric === "revenue" ? "revenue" : data.metric === "satisfaction" ? "satisfaction" : data.metric;
+      const direction = data.sortDirection || queryPlan.sortDirection || "desc";
+      const sortedRows = [...rows].sort((left, right) => direction === "asc"
+        ? Number(left[valueKey]) - Number(right[valueKey])
+        : Number(right[valueKey]) - Number(left[valueKey]));
+      const selected = sortedRows[0];
+      const labelKey = data.grouping === "channel" ? "channel" : "department";
+      if (selected && selected[labelKey] === data.selected[labelKey] && Number(selected[valueKey]) === Number(data.selected[valueKey])) {
+        return {
+          answer: `**${selected[labelKey]}** ranks first for ${direction === "asc" ? "lowest" : "highest"} average ${data.metric} (${selected[valueKey]}${data.metric === "satisfaction" ? "/5" : ""}).\n\n| Rank | ${data.grouping} | ${data.metric} |\n|---:|---|---:|\n${sortedRows.slice(0, 5).map((row, index) => `| ${index + 1} | ${row[labelKey]} | ${row[valueKey]}${data.metric === "satisfaction" ? "/5" : ""} |`).join("\n")}\n\nThe result uses the verified ${data.aggregation} of ${data.metric} grouped by ${data.grouping}; ${direction === "asc" ? "ascending" : "descending"} order was applied.`,
+          insights: [`${selected[labelKey]} is the verified ${direction === "asc" ? "lowest" : "highest"} ${data.metric} group.`],
+          recommendations: [],
+        };
+      }
+    }
+    const employees = data.employeesByProxy || [];
+    return {
+      answer: `“Hard-working” is not directly measured in the dataset. Using **${data.proxyMetric}** as a transparent proxy, ${employees.map((employee) => `**${employee.name}** (${employee.performanceRating}/5)`).join(" and ")} ${employees.length === 1 ? "ranks first" : "tie for the highest recorded result"}.\n\nLimitation: a performance rating is not proof of effort, hours worked, or dedication.`,
+      insights: [`Subjective ranking used ${data.proxyMetric} as the proxy metric.`],
+      recommendations: [],
+    };
+  }
+  const ranked = data.byRegion || data.byDepartment || data.departments || data.byCampaign || data.byChannel || data.byCategory;
+  if (Array.isArray(ranked) && ranked.length) {
+    const labelKey = ["byRegion", "byDepartment", "byCampaign", "byChannel", "byCategory"].find((key) => Array.isArray(data[key]))?.replace("by", "").toLowerCase();
+    const questionText = String(queryPlan.originalQuestion || "").toLowerCase();
+    const valueKey = queryPlan.domain === "HR"
+      ? questionText.includes("satisfaction") ? "satisfaction" : questionText.includes("attrition") ? "attritionRate" : "performanceRating"
+      : queryPlan.domain === "Operations" ? "defectRatePct" : queryPlan.domain === "Marketing" ? "roiPct" : "revenue";
+    const rows = ranked.slice(0, 5);
+    const label = (row) => row[labelKey] || row.department || row.region || row.campaign || row.channel || row.category;
+    return {
+      answer: `**${label(rows[0])}** ranks first for ${valueKey.replace(/Pct$/, "").replace(/([A-Z])/g, " $1").toLowerCase()} (${rows[0][valueKey] ?? "not available"}${valueKey.endsWith("Pct") ? "%" : ""}).\n\n| Rank | ${labelKey || "Group"} | ${valueKey.replace(/([A-Z])/g, " $1")} |\n|---:|---|---:|\n${rows.map((row, index) => `| ${index + 1} | ${label(row)} | ${row[valueKey] ?? "n/a"}${valueKey.endsWith("Pct") ? "%" : ""} |`).join("\n")}\n\nThe ranking uses the specialist's grouped metric after applying the available dataset records; it is descriptive, not causal.`,
+      insights: [`${label(rows[0])} ranks first for the requested ${valueKey} metric.`],
+      recommendations: [],
+    };
+  }
+
+  if (queryPlan.operation && queryPlan.operation !== "employee_ranking") {
+    return {
+      answer: `I could not safely produce the requested ${queryPlan.metrics?.[0] || "grouped"} result because the selected analytics did not return the required grouping.`,
+      insights: ["The verified analytics result did not match the requested operation."],
+      recommendations: [],
+    };
+  }
+
   const employeeMetrics = getEmployeeMetrics(context);
   if (!employeeMetrics.bestEmployee?.length) {
     return {
@@ -143,18 +274,14 @@ const makeRankingAnswer = (context = {}, findings = []) => {
 };
 
 const makeComparisonAnswer = (message, findings = [], context = {}) => {
-  const hr = findings.find((f) => f?.agent === "HR Agent")?.data || {};
-  const sales = findings.find((f) => f?.agent === "Sales Agent")?.data || {};
-  const employeeAverage = hr.averagePerformanceRating ?? getEmployeeMetrics(context).averagePerformance;
-  const totalRevenue = sales.totalRevenue ?? 0;
-  const attainment = sales.targetAttainmentPct ?? 0;
+  const comparison = findings.find((f) => f?.agent === "Data Analyst Agent")?.data?.comparison;
+  const correlationText = comparison?.correlation?.available
+    ? `Pearson correlation (r): ${comparison.correlation.coefficient}\n\nStrength: ${comparison.correlation.strength}\n\nComparable departments: ${comparison.comparedDepartments}\n\nRevenue source: ${comparison.revenueSource}`
+    : `Pearson correlation: unavailable\n\nComparable departments: ${comparison?.comparedDepartments || 0}\n\n${comparison?.correlation?.message || "At least three comparable departments are required."}`;
 
   return {
-    answer: `### Sales vs Employee Performance\n\n| Metric | Value |\n|---|---:|\n| Average employee performance | ${Number(employeeAverage || 0).toFixed(2)} / 5 |\n| Total sales revenue | ${asCurrency(totalRevenue)} |\n| Sales target attainment | ${Number(attainment || 0).toFixed(1)}% |\n\n### Interpretation\nSales performance is currently reported at ${Number(attainment || 0).toFixed(1)}% target attainment, while the average employee performance rating is ${Number(employeeAverage || 0).toFixed(2)}/5. These metrics describe different dimensions of the organization and should not be treated as directly equivalent.\n\n### Key Observation\nThe active dataset supports a descriptive comparison, but it does not establish that employee performance directly caused the sales result.`,
-    insights: [
-      `Average employee performance is ${Number(employeeAverage || 0).toFixed(2)}/5.`,
-      `Sales target attainment is ${Number(attainment || 0).toFixed(1)}%.`,
-    ],
+    answer: `### Pearson Correlation\n\n${correlationText}\n\nCorrelation does not establish causation.`,
+    insights: [correlationText.replace(/\n\n/g, " ")],
     recommendations: [],
   };
 };
@@ -212,6 +339,38 @@ const makeRiskAnswer = (findings = []) => {
   };
 };
 
+const makePrioritizationAnswer = (findings = []) => {
+  const analyst = findings.find((finding) => finding?.agent === "Data Analyst Agent");
+  const priorities = analyst?.data?.priorities;
+  if (!priorities?.available) {
+    return {
+      answer: "## Overall assessment\n\nThe active dataset does not contain enough comparable evidence to identify one area that needs the most attention.",
+      insights: ["No defensible cross-domain priority could be calculated from the available records."],
+      recommendations: ["Add comparable target, benchmark, or historical data for the relevant business areas."],
+    };
+  }
+
+  const rows = priorities.signals.slice(0, 8).map((signal) =>
+    `| ${signal.domain} | ${signal.department} | ${signal.metric} | ${signal.value}${signal.unit === "%" ? "%" : signal.unit === "/5" ? "/5" : ""} | ${signal.benchmark} | ${signal.classification === "threshold_breach" ? "Confirmed threshold breach" : signal.supportedConcern ? "Relative difference; investigate" : "No adverse difference"} |`
+  ).join("\n");
+  const selected = priorities.primaryConcern;
+  const assessment = selected
+    ? `**${selected.department} (${selected.domain})** is the clearest priority because it breaches a defined benchmark: ${selected.evidence}`
+    : "There are several indicators across the available domains, but no single priority can be selected without combining incompatible metrics into an arbitrary score.";
+  const recommendation = selected
+    ? `Review ${selected.department}'s ${selected.metric} first and verify the underlying records, period, and target before taking corrective action.`
+    : "Use domain-specific targets or a common business-impact measure to decide which indicator should be prioritized.";
+  const evidenceInterpretation = priorities.signals.some((signal) => signal.classification === "relative_difference")
+    ? "Relative differences are shown as investigation signals only; they are not official thresholds and are not directly comparable across metric units."
+    : "Each listed concern is tied to a documented threshold or a clearly stated comparison.";
+
+  return {
+    answer: `## Overall assessment\n\n${assessment}\n\n## Evidence\n\n| Domain | Area | Indicator | Value | Benchmark | Interpretation |\n|---|---|---|---:|---|---|\n${rows}\n\n## Why it matters\n\n${evidenceInterpretation} These observations are not proof of cause. The metrics use different units and definitions, so PerformIQ did not combine them into an unsupported composite score.\n\n## Recommended next step\n\n${recommendation}`,
+    insights: priorities.signals.map((signal) => signal.evidence),
+    recommendations: [recommendation],
+  };
+};
+
 const makeExecutiveSummaryAnswer = (message, findings = [], context = {}) => {
   const hr = findings.find((f) => f?.agent === "HR Agent")?.data || {};
   const sales = findings.find((f) => f?.agent === "Sales Agent")?.data || {};
@@ -237,7 +396,7 @@ const makeExecutiveSummaryAnswer = (message, findings = [], context = {}) => {
   };
 };
 
-export function runExecutiveAgent({ message, findings = [], dataset, context, aiStatus }) {
+export function runExecutiveAgent({ message, findings = [], dataset, context, aiStatus, queryPlan = {} }) {
   const activeFindings = findings.filter((f) => f && (f.agent !== "Data Analyst Agent" || f.findings?.length));
   const unsupportedResult = activeFindings.find((f) => f.canAnswer === false || f.available === false);
 
@@ -255,14 +414,30 @@ export function runExecutiveAgent({ message, findings = [], dataset, context, ai
     };
   }
 
-  const questionType = classifyQuestionType(message, activeFindings);
+  const questionType = queryPlan.operation === "monthly_target_achievement" || queryPlan.operation === "conditional_count" || queryPlan.task === "aggregation"
+    ? "DIRECT_LOOKUP"
+    : queryPlan.operation === "employee_ranking" || queryPlan.operation === "group_ranking" || queryPlan.task === "ranking"
+      ? "RANKING"
+    : queryPlan.task === "comparison"
+      ? "COMPARISON"
+      : queryPlan.task === "trend analysis" || queryPlan.task === "explanation"
+        ? "WHY_ANALYSIS"
+        : queryPlan.task === "risk identification"
+          ? "RISK_ANALYSIS"
+          : queryPlan.task === "business prioritization"
+            ? "BUSINESS_PRIORITIZATION"
+          : queryPlan.task === "executive summary"
+            ? "EXECUTIVE_SUMMARY"
+          : queryPlan.task === "aggregation"
+            ? "DIRECT_LOOKUP"
+          : classifyQuestionType(message, activeFindings);
   const safeContext = context || {};
 
   if (questionType === "EXECUTIVE_SUMMARY") {
     return { ...makeExecutiveSummaryAnswer(message, activeFindings, safeContext), aiStatus };
   }
   if (questionType === "RANKING") {
-    return { ...makeRankingAnswer(safeContext, activeFindings), aiStatus };
+    return { ...makeRankingAnswer(safeContext, activeFindings, queryPlan), aiStatus };
   }
   if (questionType === "COMPARISON") {
     return { ...makeComparisonAnswer(message, activeFindings, safeContext), aiStatus };
@@ -273,8 +448,20 @@ export function runExecutiveAgent({ message, findings = [], dataset, context, ai
   if (questionType === "RISK_ANALYSIS") {
     return { ...makeRiskAnswer(activeFindings), aiStatus };
   }
+  if (questionType === "BUSINESS_PRIORITIZATION") {
+    return { ...makePrioritizationAnswer(activeFindings), aiStatus };
+  }
   if (questionType === "DIRECT_LOOKUP") {
-    return { ...makeDirectLookupAnswer(message, activeFindings, safeContext), aiStatus };
+    return { ...makeDirectLookupAnswer(message, activeFindings, safeContext, queryPlan), aiStatus };
+  }
+
+  if (!activeFindings.length) {
+    return {
+      answer: `I can't answer **${message}** from the active dataset because no relevant domain records or supported metric were available.`,
+      insights: ["No relevant domain records were available for this question."],
+      recommendations: [],
+      aiStatus,
+    };
   }
 
   const primarySpecialist = activeFindings.find((f) => f.agent !== "Data Analyst Agent" && f.findings?.length) || activeFindings[0];
@@ -288,4 +475,3 @@ export function runExecutiveAgent({ message, findings = [], dataset, context, ai
     aiStatus,
   };
 }
-

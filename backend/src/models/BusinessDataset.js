@@ -25,7 +25,7 @@ const marketingRecordSchema = new mongoose.Schema(
     impressions: { type: Number, default: 0 },
     clicks: { type: Number, default: 0 },
     visitors: { type: Number, default: 0 },
-    leads: { type: Number, default: 0 },
+    leads: { type: Number, default: null },
     conversions: { type: Number, default: 0 },
     spend: { type: Number, default: 0 },
     revenue: { type: Number, default: 0 },

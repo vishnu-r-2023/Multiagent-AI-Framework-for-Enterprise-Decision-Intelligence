@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { askPerformIqAi } from "../services/aiApi";
@@ -36,19 +36,25 @@ function AICommandCenterPage() {
   const [conversation, setConversation] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState("");
-  const latest = useMemo(() => [...conversation].reverse().find((item) => item.type === "response")?.payload || null, [conversation]);
+  const [activeResponse, setActiveResponse] = useState(null);
+  const requestSequence = useRef(0);
 
   const submitQuestion = async (event) => {
     event?.preventDefault();
     const message = question.trim();
     if (!message || isLoading) return;
+    const sequence = ++requestSequence.current;
     setError("");
+    setActiveResponse(null);
     setConversation((items) => [...items, { type: "question", message }]);
     setQuestion("");
     setIsLoading(true);
     try {
       const payload = await askPerformIqAi(message, conversation);
-      setConversation((items) => [...items, { type: "response", payload }]);
+      if (sequence === requestSequence.current) {
+        setConversation((items) => [...items, { type: "response", requestId: payload.metadata?.requestId, payload }]);
+        setActiveResponse(payload);
+      }
     } catch (requestError) {
       setError(requestError.message || "AI analysis is currently unavailable.");
     } finally {
@@ -56,7 +62,11 @@ function AICommandCenterPage() {
     }
   };
 
-  const shownAgents = latest?.agentsUsed || ["Orchestrator Agent", "Specialist agents", "Data Analyst Agent", "Executive Insight Agent"];
+  const latest = activeResponse;
+  const executedAgents = latest?.metadata?.actualAgents || [];
+  const workflowAgents = executedAgents.length
+    ? [{ agent: "Orchestrator Agent", status: "completed" }, ...executedAgents, { agent: "Executive Insight Agent", status: "completed" }]
+    : (latest?.agentsUsed || ["Orchestrator Agent", "Specialist agents", "Data Analyst Agent", "Executive Insight Agent"]).map((agent) => ({ agent, status: "completed" }));
 
   return <section className="ai-command-page px-4 pb-10 pt-5 sm:px-6 lg:px-8">
     <div className="ai-command-hero">
@@ -76,8 +86,8 @@ function AICommandCenterPage() {
       </div>
       <aside className="ai-side-panel">
         <div className="ai-side-card"><p className="ai-section-kicker">Suggested questions</p><div className="ai-prompt-list">{EXAMPLES.map((prompt) => <button key={prompt} type="button" onClick={() => setQuestion(prompt)}>{prompt}<span className="material-symbols-outlined">north_east</span></button>)}</div></div>
-        <div className="ai-side-card"><p className="ai-section-kicker">Agent workflow</p><div className="ai-agent-flow">{shownAgents.map((agent, index) => <div key={agent} className={latest ? "ai-agent-complete" : ""}><span className="material-symbols-outlined">{latest ? "check_circle" : "radio_button_unchecked"}</span><span>{agent}</span>{index < shownAgents.length - 1 && <i />}</div>)}</div></div>
-        {latest && <div className="ai-side-card"><p className="ai-section-kicker">Key insights</p><ul className="ai-insight-list">{latest.insights.slice(0, 4).map((insight) => <li key={insight}>{insight}</li>)}</ul><p className="ai-section-kicker ai-recommendation-title">Recommended actions</p><ul className="ai-insight-list">{latest.recommendations.map((recommendation) => <li key={recommendation}>{recommendation}</li>)}</ul></div>}
+        <div className="ai-side-card"><p className="ai-section-kicker">Agent workflow</p><div className="ai-agent-flow">{workflowAgents.map(({ agent, status }, index) => <div key={agent} className={status === "completed" ? "ai-agent-complete" : ""}><span className="material-symbols-outlined">{status === "completed" ? "check_circle" : "error_outline"}</span><span>{agent}</span>{index < workflowAgents.length - 1 && <i />}</div>)}</div></div>
+        {latest && <div className="ai-side-card"><p className="ai-section-kicker">Key insights</p><ul className="ai-insight-list">{(latest.insights || []).slice(0, 4).map((insight) => <li key={insight}>{insight}</li>)}</ul><p className="ai-section-kicker ai-recommendation-title">Recommended actions</p><ul className="ai-insight-list">{(latest.recommendations || []).map((recommendation) => <li key={recommendation}>{recommendation}</li>)}</ul></div>}
       </aside>
     </div>
   </section>;

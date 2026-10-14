@@ -115,6 +115,13 @@ const normalizeHeader = (value) =>
     .toLowerCase()
     .replace(/[^a-z0-9]/g, "");
 
+const MARKETING_FIELD_ALIASES = Object.freeze({
+  Leads: ["Leads", "LeadCount", "TotalLeads", "GeneratedLeads", "LeadsGenerated"],
+});
+
+const resolveHeader = (headers, field, aliases = MARKETING_FIELD_ALIASES[field] || [field]) =>
+  aliases.map(normalizeHeader).map((alias) => headers.get(alias)).find(Boolean) || null;
+
 const toNumber = (value) => {
   const parsed = Number(String(value ?? "").replace(/[^0-9.-]/g, ""));
   return Number.isFinite(parsed) ? parsed : null;
@@ -278,6 +285,8 @@ const normalizeMarketingRows = (rows) => {
     const marketingDate = toDate(row[headers.get(normalizeHeader("MarketingDate"))]);
     const channel = String(row[headers.get(normalizeHeader("Channel"))] || "").trim();
     const campaign = String(row[headers.get(normalizeHeader("Campaign"))] || "").trim();
+    const leadsHeader = resolveHeader(headers, "Leads");
+    const parsedLeads = leadsHeader ? toNumber(row[leadsHeader]) : null;
 
     if (!marketingDate || !channel || !campaign) {
       invalidRows += 1;
@@ -291,7 +300,7 @@ const normalizeMarketingRows = (rows) => {
       impressions: Math.max(0, Math.round(toNumber(row[headers.get(normalizeHeader("Impressions"))]) || 0)),
       clicks: Math.max(0, Math.round(toNumber(row[headers.get(normalizeHeader("Clicks"))]) || 0)),
       visitors: Math.max(0, Math.round(toNumber(row[headers.get(normalizeHeader("Visitors"))]) || 0)),
-      leads: Math.max(0, Math.round(toNumber(row[headers.get(normalizeHeader("Leads"))]) || 0)),
+      leads: parsedLeads === null ? null : Math.max(0, Math.round(parsedLeads)),
       conversions: Math.max(0, Math.round(toNumber(row[headers.get(normalizeHeader("Conversions"))]) || 0)),
       spend: Math.max(0, Math.round(toNumber(row[headers.get(normalizeHeader("Spend"))]) || 0)),
       revenue: Math.max(0, Math.round(toNumber(row[headers.get(normalizeHeader("Revenue"))]) || 0)),

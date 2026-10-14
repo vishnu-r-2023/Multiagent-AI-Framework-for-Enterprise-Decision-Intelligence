@@ -1,7 +1,4 @@
-import { verifyAuthToken } from "../utils/authToken.js";
-
-const getAuthSecret = () =>
-  process.env.AUTH_TOKEN_SECRET || process.env.JWT_SECRET || "dev-auth-secret-change-me";
+import { getAuthSecret, verifyAuthToken } from "../utils/authToken.js";
 
 const getBearerToken = (authorizationHeader) => {
   const [scheme, token] = String(authorizationHeader || "").split(" ");

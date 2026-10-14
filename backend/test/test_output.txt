@@ -3,15 +3,49 @@
 =================================================
 
 [PASS] Test 1: Intent detection routes specific HR questions to HR
-[PASS] Test 2: Agent selection respects the actual question, not generic keywords
-[PASS] Test 3: Best employee answers use an employee ID from the active dataset
-[PASS] Test 4: Follow-up questions keep the current context grounded to the previous department
-[PASS] Test 5: HR Routing & Analysis - Attrition Question
-[PASS] Test 6: Sales Routing & Analysis - Revenue Question
-[PASS] Test 7: Finance Routing & Analysis - Total Expenses Question
-[PASS] Test 8: Marketing Routing & Analysis - Best Campaign Question
-[PASS] Test 9: Operations Routing & Analysis - Bottlenecks & Efficiency Question
-[PASS] Test 10: Unsupported Question Handling - Customer Lifetime Value
-[PASS] Test 11: Different questions produce meaningfully different output answers
+[PASS] Test 2: Correlation comparison matches department suffix variants
+[PASS] Test 3: Correlation uses HR department revenue when Sales matches are insufficient
+[PASS] Test 4: Correlation reports constant metrics instead of a misleading sample-size error
+[PASS] Test 5: Agent selection respects the actual question, not generic keywords
+[PASS] Test 6: Query plans capture task, domain, dimensions, and available columns
+[PASS] Test 7: Monthly target achievement is not confused with employee ranking
+[PASS] Test 8: Monthly achievement deduplicates repeated targets and ignores invalid denominators
+[PASS] Test 10: Sales performance stays focused on Sales and does not invoke mixed-domain synthesis
+[PASS] Test 11: Marketing lead count uses the leads field and does not substitute conversions
+[PASS] Test 12: Missing marketing leads returns an explicit limitation
+[PASS] Test 13: Lead aggregation preserves numeric sum semantics and metric metadata
+[PASS] Test 14: Lead record and distinct-lead requests use their explicit counting semantics
+[PASS] Test 15: Unsupported lead analytics cannot be replaced by marketing summary evidence
+[PASS] Test 16: Subjective employee ranking uses a transparent proxy and limitation
+[PASS] Test 16: Monthly sales question returns the verified month instead of an employee ranking
+[PASS] Test 17: Ambiguous performance wording remains a clarification instead of a guessed domain
+[PASS] Test 18: Broad management questions use cross-domain prioritization
+[PASS] Test 19: Cross-domain priorities expose benchmark evidence without a composite score
+[PASS] Test 20: Single-domain prioritization still runs the cross-domain analyst contract
+[PASS] Test 21: Cross-domain response states when evidence cannot select one priority
+[PASS] Test 22: Risk evidence does not treat equal zero defect rates as an adverse signal
+[PASS] Test 23: Cross-domain risk selection does not rank incompatible relative differences against a threshold breach
+[PASS] Test 24: A documented sole threshold breach may be selected without inventing a common severity score
+[PASS] Test 25: Best employee answers use an employee ID from the active dataset
+[PASS] Test 26: Follow-up questions keep the current context grounded to the previous department
+[PASS] Test 27: Follow-up references include the prior entity and response context
+[PASS] Test 28: HR Routing & Analysis - Attrition Question
+[PASS] Test 29: Sales Routing & Analysis - Revenue Question
+[PASS] Test 30: Finance Routing & Analysis - Total Expenses Question
+[PASS] Test 31: Marketing Routing & Analysis - Best Campaign Question
+[PASS] Test 32: Operations Routing & Analysis - Bottlenecks & Efficiency Question
+[PASS] Test 33: Attrition counts use source records instead of reversing rounded percentages
+[PASS] Test 34: Zero denominators are reported as unavailable rather than zero performance
+[PASS] Test 35: Aggregation query plans produce direct metric answers
+[PASS] Test 36: Unsupported Question Handling - Customer Lifetime Value
+[PASS] Test 37: Unsupported causal explanations do not become causal claims
+[PASS] Test 38: Different questions produce meaningfully different output answers
+[PASS] Test 39: Attrition = Yes is a conditional count, not a rate
+[PASS] Test 40: Broad business risks route to prioritization without domain clarification
+[PASS] Test 41: A domain clarification answer preserves the pending operation
+[PASS] Test 42: Highest marketing-channel revenue uses channel grouping and revenue, not ROI
+[PASS] Test 43: Missing marketing channel data produces an explicit limitation
+[PASS] Test 44: Lowest and highest average satisfaction use the requested sort direction
+[PASS] Test 45: Grouped ranking selection is deterministic when the first source group is not the minimum
 
-Results: 11/11 tests passed.
+Results: 45/45 tests passed.

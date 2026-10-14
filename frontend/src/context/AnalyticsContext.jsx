@@ -1371,6 +1371,8 @@ export function AnalyticsProvider({ children }) {
           onTimeDeliveryPct: 0,
           slaCompliancePct: 0,
           defectRatePct: 0,
+          utilizationPct: 0,
+          unitsProcessed: 0,
           count: 0,
         });
       }
@@ -1379,6 +1381,8 @@ export function AnalyticsProvider({ children }) {
       bucket.onTimeDeliveryPct += Number(record.onTimeDeliveryPct || 0);
       bucket.slaCompliancePct += Number(record.slaCompliancePct || 0);
       bucket.defectRatePct += Number(record.defectRatePct || 0);
+      bucket.utilizationPct += Number(record.utilizationPct || 0);
+      bucket.unitsProcessed += Number(record.unitsProcessed || 0);
       bucket.count += 1;
     });
 
@@ -1388,6 +1392,8 @@ export function AnalyticsProvider({ children }) {
         onTimeDeliveryPct: Number((item.onTimeDeliveryPct / Math.max(item.count, 1)).toFixed(1)),
         slaCompliancePct: Number((item.slaCompliancePct / Math.max(item.count, 1)).toFixed(1)),
         defectRatePct: Number((item.defectRatePct / Math.max(item.count, 1)).toFixed(2)),
+        utilizationPct: Number((item.utilizationPct / Math.max(item.count, 1)).toFixed(1)),
+        unitsProcessed: Math.round(item.unitsProcessed),
       }))
       .sort((left, right) => right.onTimeDeliveryPct - left.onTimeDeliveryPct);
   }, [filteredOperationsRecords]);
@@ -1401,6 +1407,7 @@ export function AnalyticsProvider({ children }) {
           month: bucket.label,
           backlogVolume: 0,
           inventoryLevel: 0,
+          unitsProcessed: 0,
         },
       ])
     );
@@ -1414,12 +1421,14 @@ export function AnalyticsProvider({ children }) {
       const bucket = grouped.get(bucketKey);
       bucket.backlogVolume += Number(record.backlogVolume || 0);
       bucket.inventoryLevel += Number(record.inventoryLevel || 0);
+      bucket.unitsProcessed += Number(record.unitsProcessed || 0);
     });
 
     return buckets.map((bucket) => ({
       month: bucket.label,
       backlogVolume: Math.round(grouped.get(bucket.key)?.backlogVolume || 0),
       inventoryLevel: Math.round(grouped.get(bucket.key)?.inventoryLevel || 0),
+      unitsProcessed: Math.round(grouped.get(bucket.key)?.unitsProcessed || 0),
     }));
   }, [activeDateRange.months, filteredOperationsRecords]);
 

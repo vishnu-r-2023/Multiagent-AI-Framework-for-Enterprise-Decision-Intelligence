@@ -10,11 +10,9 @@ import {
   PieChart,
   ResponsiveContainer,
   Scatter,
-  ScatterChart,
   Tooltip,
   XAxis,
   YAxis,
-  ZAxis,
 } from "recharts";
 import ChartPanel from "../components/common/ChartPanel";
 import MetricCard from "../components/common/MetricCard";
@@ -31,6 +29,33 @@ function OverviewPage() {
     experienceVsPerformance,
     ppfFrontier,
   } = useAnalytics();
+
+  const experiencePerformanceTrend = [
+    { experienceBand: "0-5 yrs", min: 0, max: 5 },
+    { experienceBand: "6-10 yrs", min: 6, max: 10 },
+    { experienceBand: "11-15 yrs", min: 11, max: 15 },
+    { experienceBand: "16-20 yrs", min: 16, max: 20 },
+    { experienceBand: "21-30 yrs", min: 21, max: 30 },
+    { experienceBand: "31+ yrs", min: 31, max: Number.POSITIVE_INFINITY },
+  ].map((band) => {
+    const matchingEmployees = experienceVsPerformance.filter(
+      (employee) =>
+        employee.yearsExperience >= band.min &&
+        employee.yearsExperience <= band.max
+    );
+
+    const averagePerformance =
+      matchingEmployees.length > 0
+        ? matchingEmployees.reduce((sum, employee) => sum + employee.performanceRating, 0) /
+          matchingEmployees.length
+        : 0;
+
+    return {
+      experienceBand: band.experienceBand,
+      averagePerformance: Number(averagePerformance.toFixed(2)),
+      employees: matchingEmployees.length,
+    };
+  });
 
   return (
     <div className="mx-auto max-w-[1700px] space-y-6 p-4 sm:p-6 lg:p-8">
@@ -198,31 +223,29 @@ function OverviewPage() {
 
         <ChartPanel
           title="Experience vs Performance"
-          subtitle="Scatter plot of years of experience against performance rating"
+          subtitle="Average performance by experience band"
           requiresDataset
         >
           <div className="h-[340px]">
             <ResponsiveContainer width="100%" height="100%">
-              <ScatterChart margin={{ top: 10, right: 24, left: 0, bottom: 8 }}>
+              <ComposedChart data={experiencePerformanceTrend} margin={{ top: 10, right: 24, left: 0, bottom: 8 }}>
                 <CartesianGrid stroke="#e2e8f0" strokeDasharray="3 3" />
-                <XAxis
-                  type="number"
-                  dataKey="yearsExperience"
-                  name="Years Experience"
-                  unit=" yrs"
-                  tick={{ fontSize: 12 }}
+                <XAxis dataKey="experienceBand" tick={{ fontSize: 12 }} />
+                <YAxis domain={[0, 5]} tickCount={6} tick={{ fontSize: 12 }} />
+                <Tooltip
+                  formatter={(value) => [Number(value).toFixed(2), "Avg performance"]}
+                  labelFormatter={(label) => `Experience: ${label}`}
                 />
-                <YAxis
-                  type="number"
-                  domain={[1, 5]}
-                  dataKey="performanceRating"
-                  name="Performance"
-                  tick={{ fontSize: 12 }}
+                <Bar dataKey="averagePerformance" name="Avg performance" fill="#f97316" radius={[8, 8, 0, 0]} />
+                <Line
+                  type="monotone"
+                  dataKey="averagePerformance"
+                  name="Performance trend"
+                  stroke="#ea580c"
+                  strokeWidth={3}
+                  dot={{ r: 4, fill: "#f97316" }}
                 />
-                <ZAxis type="number" dataKey="monthlyIncome" range={[60, 420]} />
-                <Tooltip cursor={{ strokeDasharray: "3 3" }} />
-                <Scatter data={experienceVsPerformance} fill="#f97316" />
-              </ScatterChart>
+              </ComposedChart>
             </ResponsiveContainer>
           </div>
         </ChartPanel>

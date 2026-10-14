@@ -25,6 +25,28 @@ function FinanceOverviewPage() {
     budgetAllocationByDepartment,
     formatters,
   } = useAnalytics();
+  const hasBudgetData = budgetAllocationByDepartment.some(
+    (item) =>
+      Number.isFinite(item.totalBudgetK) &&
+      item.totalBudgetK > 0 &&
+      Number.isFinite(item.personnelBudgetK) &&
+      Number.isFinite(item.trainingBudgetK) &&
+      Number.isFinite(item.operationsBudgetK)
+  );
+  const isSingleDepartment = budgetAllocationByDepartment.length === 1;
+  const singleDepartment = budgetAllocationByDepartment[0];
+  const singleBudgetBreakdown = singleDepartment
+    ? [
+        { category: "Personnel", amountK: singleDepartment.personnelBudgetK },
+        { category: "Training", amountK: singleDepartment.trainingBudgetK },
+        { category: "Operations", amountK: singleDepartment.operationsBudgetK },
+      ]
+    : [];
+  const financialSnapshot = [
+    { category: "Revenue", amount: financeKpis.revenue },
+    { category: "Expenses", amount: financeKpis.expenses },
+    { category: "Net Profit", amount: Math.max(0, financeKpis.netProfit) },
+  ];
 
   return (
     <div className="mx-auto max-w-[1700px] space-y-6 p-4 sm:p-6 lg:p-8">
@@ -111,31 +133,114 @@ function FinanceOverviewPage() {
 
       <section>
         <ChartPanel
-          title="Budget Allocation by Department"
-          subtitle="Stacked allocation of personnel, training, and operations budgets (in thousands)"
+          title={
+            hasBudgetData ? "Budget Allocation by Department" : "Financial Snapshot"
+          }
+          subtitle={
+            hasBudgetData
+              ? "Stacked allocation of personnel, training, and operations budgets (in thousands)"
+              : "Revenue, expenses, and net profit for the selected period"
+          }
           requiresDataset
         >
-          <div className="h-[340px]">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={budgetAllocationByDepartment} margin={{ top: 10, right: 16, left: 12, bottom: 8 }}>
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
-                <XAxis dataKey="department" tick={{ fontSize: 11 }} />
-                <YAxis unit="K" />
-                <Tooltip formatter={(value) => `${value}K`} />
-                <Legend />
-                <Bar dataKey="personnelBudgetK" stackId="budget" fill="#10b981" name="Personnel" />
-                <Bar dataKey="trainingBudgetK" stackId="budget" fill="#f59e0b" name="Training" />
-                <Bar dataKey="operationsBudgetK" stackId="budget" name="Operations">
-                  {budgetAllocationByDepartment.map((item, index) => (
-                    <Cell
-                      key={`operations-${item.department}`}
-                      fill={VIBRANT_CHART_COLORS[(index + 2) % VIBRANT_CHART_COLORS.length]}
+          {!hasBudgetData ? (
+            <div className="space-y-3">
+              <div className="h-[260px]">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={financialSnapshot} margin={{ top: 10, right: 16, left: 12, bottom: 8 }}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                    <XAxis dataKey="category" tick={{ fontSize: 11 }} />
+                    <YAxis tickFormatter={(value) => formatters.compactCurrency(value)} />
+                    <Tooltip formatter={(value) => formatters.currency(value)} />
+                    <Bar dataKey="amount" radius={[7, 7, 0, 0]}>
+                      {financialSnapshot.map((item, index) => (
+                        <Cell
+                          key={item.category}
+                          fill={VIBRANT_CHART_COLORS[(index + 1) % VIBRANT_CHART_COLORS.length]}
+                        />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="grid grid-cols-3 gap-2 text-center">
+                {financialSnapshot.map((item) => (
+                  <div key={item.category} className="rounded-xl bg-slate-100 px-2 py-2">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+                      {item.category}
+                    </p>
+                    <p className="mt-1 text-sm font-bold text-slate-900">
+                      {formatters.compactCurrency(item.amount)}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : isSingleDepartment ? (
+            <div className="space-y-3">
+              <div className="h-[260px]">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart
+                    data={hasBudgetData ? singleBudgetBreakdown : financialSnapshot}
+                    margin={{ top: 10, right: 16, left: 12, bottom: 8 }}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                    <XAxis dataKey="category" tick={{ fontSize: 11 }} />
+                    <YAxis tickFormatter={(value) => (hasBudgetData ? `${value}K` : formatters.compactCurrency(value))} />
+                    <Tooltip
+                      formatter={(value) =>
+                        hasBudgetData ? `${value}K` : formatters.currency(value)
+                      }
                     />
-                  ))}
-                </Bar>
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
+                    <Bar dataKey={hasBudgetData ? "amountK" : "amount"} radius={[7, 7, 0, 0]}>
+                      {(hasBudgetData ? singleBudgetBreakdown : financialSnapshot).map((item, index) => (
+                        <Cell
+                          key={item.category}
+                          fill={VIBRANT_CHART_COLORS[(index + 1) % VIBRANT_CHART_COLORS.length]}
+                        />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="grid grid-cols-3 gap-2 text-center">
+                {(hasBudgetData ? singleBudgetBreakdown : financialSnapshot).map((item) => (
+                  <div key={item.category} className="rounded-xl bg-slate-100 px-2 py-2">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+                      {item.category}
+                    </p>
+                    <p className="mt-1 text-sm font-bold text-slate-900">
+                      {hasBudgetData
+                        ? `${formatters.number(item.amountK)}K`
+                        : formatters.compactCurrency(item.amount)}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="h-[340px]">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={budgetAllocationByDepartment} margin={{ top: 10, right: 16, left: 12, bottom: 8 }}>
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                  <XAxis dataKey="department" tick={{ fontSize: 11 }} />
+                  <YAxis unit="K" />
+                  <Tooltip formatter={(value) => `${value}K`} />
+                  <Legend />
+                  <Bar dataKey="personnelBudgetK" stackId="budget" fill="#10b981" name="Personnel" />
+                  <Bar dataKey="trainingBudgetK" stackId="budget" fill="#f59e0b" name="Training" />
+                  <Bar dataKey="operationsBudgetK" stackId="budget" name="Operations">
+                    {budgetAllocationByDepartment.map((item, index) => (
+                      <Cell
+                        key={`operations-${item.department}`}
+                        fill={VIBRANT_CHART_COLORS[(index + 2) % VIBRANT_CHART_COLORS.length]}
+                      />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
         </ChartPanel>
       </section>
     </div>

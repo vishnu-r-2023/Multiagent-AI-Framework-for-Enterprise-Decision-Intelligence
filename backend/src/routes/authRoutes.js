@@ -1,7 +1,7 @@
 import express from "express";
 import { requireAuth } from "../middleware/requireAuth.js";
 import { User } from "../models/User.js";
-import { createAuthToken } from "../utils/authToken.js";
+import { createAuthToken, getAuthSecret } from "../utils/authToken.js";
 import { hashPassword, verifyPassword } from "../utils/password.js";
 
 const router = express.Router();
@@ -57,9 +57,6 @@ const deriveDisplayName = (email) => {
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
     .join(" ");
 };
-
-const getAuthSecret = () =>
-  process.env.AUTH_TOKEN_SECRET || process.env.JWT_SECRET || "dev-auth-secret-change-me";
 
 router.post("/signup", async (req, res, next) => {
   try {

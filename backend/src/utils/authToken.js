@@ -7,6 +7,15 @@ const base64UrlDecode = (value) => Buffer.from(value, "base64url").toString("utf
 
 const sign = (value, secret) => crypto.createHmac("sha256", secret).update(value).digest("base64url");
 
+export function getAuthSecret() {
+  const configuredSecret = process.env.AUTH_TOKEN_SECRET || process.env.JWT_SECRET;
+  if (configuredSecret) return configuredSecret;
+  if (String(process.env.NODE_ENV || "").toLowerCase() === "production") {
+    throw new Error("AUTH_TOKEN_SECRET must be configured in production.");
+  }
+  return "dev-auth-secret-change-me";
+}
+
 export function createAuthToken(payload, secret, expiresInSeconds = 7 * 24 * 60 * 60) {
   const now = Math.floor(Date.now() / 1000);
   const header = base64UrlEncode(JSON.stringify({ alg: TOKEN_ALGORITHM, typ: "JWT" }));

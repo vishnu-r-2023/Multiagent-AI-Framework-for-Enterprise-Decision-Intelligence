@@ -3,6 +3,7 @@ import {
   BarChart,
   CartesianGrid,
   Cell,
+  ComposedChart,
   Legend,
   Line,
   LineChart,
@@ -31,6 +32,17 @@ function OperationsPage() {
 
   const hasOperationsDataset = operationsRecords.length > 0;
   const hasFilteredOperations = filteredOperationsRecords.length > 0;
+  const hasQualityMetrics = operationsQualityByDepartment.some(
+    (item) => item.onTimeDeliveryPct > 0 || item.slaCompliancePct > 0 || item.defectRatePct > 0
+  );
+  const hasInventoryMetrics = backlogInventoryTrend.some(
+    (item) => item.backlogVolume > 0 || item.inventoryLevel > 0
+  );
+  const hasSingleProcess = processUtilization.length === 1;
+  const totalDowntimeMinutes = filteredOperationsRecords.reduce(
+    (sum, record) => sum + Number(record.downtimeMinutes || 0),
+    0
+  );
 
   const emptyState = (
     <div className="flex h-[320px] items-center justify-center text-center text-sm text-slate-500">
@@ -136,24 +148,77 @@ function OperationsPage() {
           requiresDataset
         >
           {hasFilteredOperations ? (
-            <div className="h-[320px]">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={processUtilization} margin={{ top: 10, right: 16, left: -4, bottom: 8 }}>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
-                  <XAxis dataKey="processName" tick={{ fontSize: 11 }} />
-                  <YAxis unit="%" />
-                  <Tooltip formatter={(value) => `${value}%`} />
-                  <Bar dataKey="utilizationPct" radius={[6, 6, 0, 0]}>
-                    {processUtilization.map((item, index) => (
-                      <Cell
-                        key={`process-utilization-${item.processName}`}
-                        fill={VIBRANT_CHART_COLORS[index % VIBRANT_CHART_COLORS.length]}
+            hasSingleProcess ? (
+              <div className="space-y-3">
+                <div className="h-[230px]">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <ComposedChart data={processUtilization} margin={{ top: 10, right: 8, left: 0, bottom: 4 }}>
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                      <XAxis dataKey="processName" tick={{ fontSize: 11 }} />
+                      <YAxis yAxisId="percent" domain={[0, 100]} unit="%" tick={{ fontSize: 11 }} />
+                      <YAxis yAxisId="units" orientation="right" tick={{ fontSize: 11 }} />
+                      <Tooltip
+                        formatter={(value, name) =>
+                          name === "Utilization"
+                            ? `${Number(value).toFixed(1)}%`
+                            : formatters.number(value)
+                        }
                       />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
+                      <Legend />
+                      <Bar
+                        yAxisId="percent"
+                        dataKey="utilizationPct"
+                        fill="#8b5cf6"
+                        name="Utilization"
+                        radius={[6, 6, 0, 0]}
+                      />
+                      <Line
+                        yAxisId="units"
+                        type="monotone"
+                        dataKey="unitsProcessed"
+                        stroke="#0f766e"
+                        strokeWidth={3}
+                        name="Units Processed"
+                        dot={{ r: 4 }}
+                      />
+                    </ComposedChart>
+                  </ResponsiveContainer>
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-center">
+                  <div className="rounded-xl bg-teal-50 px-2 py-2">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-teal-700">Units Processed</p>
+                    <p className="mt-1 text-sm font-bold text-teal-900">
+                      {formatters.number(processUtilization[0].unitsProcessed)}
+                    </p>
+                  </div>
+                  <div className="rounded-xl bg-slate-100 px-2 py-2">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-600">Cycle Time</p>
+                    <p className="mt-1 text-sm font-bold text-slate-900">
+                      {formatters.number(processUtilization[0].cycleTimeMinutes)} min
+                    </p>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="h-[320px]">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={processUtilization} margin={{ top: 10, right: 16, left: -4, bottom: 8 }}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                    <XAxis dataKey="processName" tick={{ fontSize: 11 }} />
+                    <YAxis unit="%" />
+                    <Tooltip formatter={(value) => `${value}%`} />
+                    <Bar dataKey="utilizationPct" radius={[6, 6, 0, 0]}>
+                      {processUtilization.map((item, index) => (
+                        <Cell
+                          key={`process-utilization-${item.processName}`}
+                          fill={VIBRANT_CHART_COLORS[index % VIBRANT_CHART_COLORS.length]}
+                        />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            )
           ) : (
             emptyState
           )}
@@ -162,36 +227,84 @@ function OperationsPage() {
 
       <section className="grid grid-cols-1 gap-4 xl:grid-cols-2">
         <ChartPanel
-          title="Service Quality by Department"
-          subtitle="On-time delivery, SLA compliance, and defect rates"
+          title={hasQualityMetrics ? "Service Quality by Department" : "Output by Department"}
+          subtitle={
+            hasQualityMetrics
+              ? "On-time delivery, SLA compliance, and defect rates"
+              : "Units processed by department from the uploaded Operations data"
+          }
           requiresDataset
         >
           {hasFilteredOperations ? (
-            <div className="h-[320px]">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart
-                  data={operationsQualityByDepartment}
-                  margin={{ top: 10, right: 16, left: 0, bottom: 8 }}
-                >
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
-                  <XAxis dataKey="department" tick={{ fontSize: 11 }} />
-                  <YAxis />
-                  <Tooltip formatter={(value) => `${value}%`} />
-                  <Legend />
-                  <Bar dataKey="onTimeDeliveryPct" fill="#10b981" name="On-Time Delivery" />
-                  <Bar dataKey="slaCompliancePct" fill="#3b82f6" name="SLA Compliance" />
-                  <Bar dataKey="defectRatePct" fill="#f97316" name="Defect Rate" />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
+            hasQualityMetrics ? (
+              <div className="h-[320px]">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart
+                    data={operationsQualityByDepartment}
+                    margin={{ top: 10, right: 16, left: 0, bottom: 8 }}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                    <XAxis dataKey="department" tick={{ fontSize: 11 }} />
+                    <YAxis />
+                    <Tooltip formatter={(value) => `${value}%`} />
+                    <Legend />
+                    <Bar dataKey="onTimeDeliveryPct" fill="#10b981" name="On-Time Delivery" />
+                    <Bar dataKey="slaCompliancePct" fill="#3b82f6" name="SLA Compliance" />
+                    <Bar dataKey="defectRatePct" fill="#f97316" name="Defect Rate" />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="h-[230px]">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <ComposedChart
+                      data={operationsQualityByDepartment}
+                      margin={{ top: 10, right: 8, left: 0, bottom: 4 }}
+                    >
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                      <XAxis dataKey="department" tick={{ fontSize: 11 }} />
+                      <YAxis yAxisId="units" tick={{ fontSize: 11 }} />
+                      <YAxis yAxisId="percent" orientation="right" domain={[0, 100]} tick={{ fontSize: 11 }} />
+                      <Tooltip
+                        formatter={(value, name) =>
+                          name === "Utilization" ? `${Number(value).toFixed(1)}%` : formatters.number(value)
+                        }
+                      />
+                      <Legend />
+                      <Bar yAxisId="units" dataKey="unitsProcessed" fill="#0f766e" name="Units Processed" radius={[6, 6, 0, 0]} />
+                      <Line yAxisId="percent" type="monotone" dataKey="utilizationPct" stroke="#7c3aed" strokeWidth={3} name="Utilization" dot={{ r: 4 }} />
+                    </ComposedChart>
+                  </ResponsiveContainer>
+                </div>
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="rounded-xl bg-teal-50 px-2 py-2">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-teal-700">Processed</p>
+                    <p className="mt-1 text-sm font-bold text-teal-900">{formatters.number(operationsKpis.totalUnitsProcessed)}</p>
+                  </div>
+                  <div className="rounded-xl bg-violet-50 px-2 py-2">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-violet-700">Utilization</p>
+                    <p className="mt-1 text-sm font-bold text-violet-900">{operationsKpis.averageUtilizationPct.toFixed(1)}%</p>
+                  </div>
+                  <div className="rounded-xl bg-slate-100 px-2 py-2">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-600">Downtime</p>
+                    <p className="mt-1 text-sm font-bold text-slate-900">{formatters.number(totalDowntimeMinutes)} min</p>
+                  </div>
+                </div>
+              </div>
+            )
           ) : (
             emptyState
           )}
         </ChartPanel>
 
         <ChartPanel
-          title="Backlog vs Inventory"
-          subtitle="Monthly operational load compared with inventory levels"
+          title={hasInventoryMetrics ? "Backlog vs Inventory" : "Monthly Output"}
+          subtitle={
+            hasInventoryMetrics
+              ? "Monthly operational load compared with inventory levels"
+              : "Units processed across the selected date range"
+          }
           requiresDataset
         >
           {hasFilteredOperations ? (
@@ -203,20 +316,32 @@ function OperationsPage() {
                   <YAxis />
                   <Tooltip />
                   <Legend />
-                  <Line
-                    type="monotone"
-                    dataKey="backlogVolume"
-                    stroke="#dc2626"
-                    strokeWidth={2.5}
-                    name="Backlog"
-                  />
-                  <Line
-                    type="monotone"
-                    dataKey="inventoryLevel"
-                    stroke="#7c3aed"
-                    strokeWidth={2.5}
-                    name="Inventory"
-                  />
+                  {hasInventoryMetrics ? (
+                    <>
+                      <Line
+                        type="monotone"
+                        dataKey="backlogVolume"
+                        stroke="#dc2626"
+                        strokeWidth={2.5}
+                        name="Backlog"
+                      />
+                      <Line
+                        type="monotone"
+                        dataKey="inventoryLevel"
+                        stroke="#7c3aed"
+                        strokeWidth={2.5}
+                        name="Inventory"
+                      />
+                    </>
+                  ) : (
+                    <Line
+                      type="monotone"
+                      dataKey="unitsProcessed"
+                      stroke="#0f766e"
+                      strokeWidth={2.5}
+                      name="Units Processed"
+                    />
+                  )}
                 </LineChart>
               </ResponsiveContainer>
             </div>

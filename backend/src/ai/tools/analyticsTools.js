@@ -2,11 +2,30 @@ import { BusinessDataset } from "../../models/BusinessDataset.js";
 import { DatasetMeta } from "../../models/DatasetMeta.js";
 import { Employee } from "../../models/Employee.js";
 
-const round = (value, digits = 1) => Number(Number(value || 0).toFixed(digits));
-const average = (values) => (values.length ? values.reduce((sum, value) => sum + Number(value || 0), 0) / values.length : 0);
-const sum = (values) => values.reduce((total, value) => total + Number(value || 0), 0);
-const percent = (part, total) => (total ? (part / total) * 100 : 0);
+const numericValues = (values) => values
+  .filter((value) => value !== null && value !== undefined && String(value).trim() !== "")
+  .map(Number)
+  .filter(Number.isFinite);
+const round = (value, digits = 1) => {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) return null;
+  return Number(Number(value).toFixed(digits));
+};
+const average = (values) => {
+  const validValues = numericValues(values);
+  return validValues.length ? validValues.reduce((total, value) => total + value, 0) / validValues.length : 0;
+};
+const sum = (values) => numericValues(values).reduce((total, value) => total + value, 0);
+const hasOwnValue = (record, field) => Object.prototype.hasOwnProperty.call(record || {}, field)
+  && record[field] !== null
+  && record[field] !== undefined
+  && String(record[field]).trim() !== "";
+const optionalSum = (records, field) => {
+  const values = records.filter((record) => hasOwnValue(record, field)).map((record) => record[field]);
+  return values.some((value) => Number.isFinite(Number(value))) ? round(sum(values)) : null;
+};
+const percent = (part, total) => (Number.isFinite(Number(total)) && Number(total) !== 0 ? (part / total) * 100 : null);
 const formatCurrency = (value) => new Intl.NumberFormat("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 2 }).format(Number(value || 0));
+const formatPercent = (value) => value === null || value === undefined ? "unavailable" : `${value}%`;
 const toLabel = (value) => String(value || "Unspecified").trim() || "Unspecified";
 
 const groupBy = (records, getKey) =>
@@ -27,6 +46,61 @@ const monthlyTotals = (records, dateField, valueField) => {
     .filter(([month]) => month !== "Unknown")
     .map(([month, rows]) => ({ month, value: round(sum(rows.map((row) => row[valueField])), 2) }))
     .sort((left, right) => left.month.localeCompare(right.month));
+};
+
+const firstPresentField = (record, fields) => fields.find((field) => record?.[field] !== undefined && record?.[field] !== null);
+
+export function calculateMonthlyTargetAchievement(records = []) {
+  const buckets = new Map();
+  const excluded = [];
+  records.forEach((record) => {
+    const dateField = firstPresentField(record, ["salesDate", "date", "transactionDate", "month"]);
+    const revenueField = firstPresentField(record, ["revenue", "sales", "salesRevenue", "amount"]);
+    const targetField = firstPresentField(record, ["target", "salesTarget", "quota"]);
+    const date = new Date(record?.[dateField]);
+    const revenue = Number(record?.[revenueField]);
+    const target = Number(record?.[targetField]);
+    if (!dateField || Number.isNaN(date.getTime()) || !Number.isFinite(revenue) || !targetField || !Number.isFinite(target) || target <= 0) {
+      excluded.push({ reason: !dateField || Number.isNaN(date.getTime()) ? "invalid date" : targetField && Number.isFinite(target) && target <= 0 ? "zero or negative target" : "missing or invalid metric" });
+      return;
+    }
+    const month = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
+    if (!buckets.has(month)) buckets.set(month, { month, revenue: 0, targetByDepartment: new Map(), sourceRows: 0 });
+    const bucket = buckets.get(month);
+    bucket.revenue += revenue;
+    bucket.sourceRows += 1;
+    const department = toLabel(record.department);
+    if (!bucket.targetByDepartment.has(department)) bucket.targetByDepartment.set(department, new Set());
+    bucket.targetByDepartment.get(department).add(target);
+  });
+
+  const months = [...buckets.values()].map((bucket) => {
+    const target = [...bucket.targetByDepartment.values()].reduce(
+      (total, values) => total + [...values].reduce((subtotal, value) => subtotal + value, 0),
+      0
+    );
+    return {
+      month: bucket.month,
+      revenue: round(bucket.revenue, 2),
+      target: round(target, 2),
+      achievementPct: round(percent(bucket.revenue, target), 2),
+      sourceRows: bucket.sourceRows,
+      targetDeduplication: "distinct target values per department and month",
+    };
+  }).sort((left, right) => left.month.localeCompare(right.month));
+
+  const validMonths = months.filter((month) => month.achievementPct !== null);
+  const highest = [...validMonths].sort((left, right) => right.achievementPct - left.achievementPct)[0] || null;
+  return {
+    available: validMonths.length > 0,
+    metric: "sales target achievement percentage",
+    grouping: "month",
+    calculation: "monthly revenue / distinct department-month target * 100",
+    months,
+    highestMonth: highest,
+    excludedRows: excluded.length,
+    excludedReasons: excluded,
+  };
 };
 
 export const calculateTrend = (points) => {
@@ -60,10 +134,17 @@ export const calculateCorrelation = (pairs) => {
   const numerator = sum(validPairs.map((pair) => (pair.x - xAverage) * (pair.y - yAverage)));
   const xDeviation = Math.sqrt(sum(validPairs.map((pair) => (pair.x - xAverage) ** 2)));
   const yDeviation = Math.sqrt(sum(validPairs.map((pair) => (pair.y - yAverage) ** 2)));
-  const coefficient = xDeviation && yDeviation ? numerator / (xDeviation * yDeviation) : 0;
+  if (!xDeviation || !yDeviation) {
+    return {
+      available: false,
+      message: "Correlation is unavailable because one compared metric has no variation.",
+      observations: validPairs.length,
+    };
+  }
+  const coefficient = numerator / (xDeviation * yDeviation);
 
   return {
-    available: Boolean(xDeviation && yDeviation),
+    available: true,
     coefficient: round(coefficient, 2),
     strength: Math.abs(coefficient) >= 0.7 ? "strong" : Math.abs(coefficient) >= 0.4 ? "moderate" : "weak",
     observations: validPairs.length,
@@ -71,7 +152,7 @@ export const calculateCorrelation = (pairs) => {
 };
 
 export const detectAnomalies = (items, getValue, getLabel, limit = 3) => {
-  const values = items.map(getValue).filter(Number.isFinite);
+  const values = items.map(getValue).filter((value) => Number.isFinite(Number(value)));
   if (values.length < 3) return [];
   const mean = average(values);
   const standardDeviation = Math.sqrt(average(values.map((value) => (value - mean) ** 2)));
@@ -139,9 +220,11 @@ export function getEmployeeStatistics(context) {
     .map(([department, rows]) => ({
       department,
       employees: rows.length,
+      attritionCount: rows.filter((row) => row.attrition === true).length,
       performanceRating: round(average(rows.map((row) => row.performanceRating)), 2),
+      revenueGenerated: round(sum(rows.map((row) => row.revenueGenerated)), 2),
       satisfaction: round(average(rows.map((row) => row.jobSatisfaction)), 2),
-      attritionRate: round(percent(rows.filter((row) => row.attrition).length, rows.length), 1),
+      attritionRate: round(percent(rows.filter((row) => row.attrition === true).length, rows.length), 1),
       goalAchievementPct: round(average(rows.map((row) => row.goalAchievementPct)), 1),
       qualityScore: round(average(rows.map((row) => row.qualityScore)), 1),
     }))
@@ -228,7 +311,7 @@ export function getMarketingSummary(context) {
   const byChannel = Object.entries(groupBy(marketingRecords, (record) => record.channel)).map(([channel, rows]) => {
     const spend = sum(rows.map((row) => row.spend));
     const revenue = sum(rows.map((row) => row.revenue));
-    return { channel, spend: round(spend, 2), revenue: round(revenue, 2), roiPct: round(percent(revenue - spend, spend), 1), conversions: round(sum(rows.map((row) => row.conversions))) };
+    return { channel, spend: round(spend, 2), revenue: round(revenue, 2), roiPct: round(percent(revenue - spend, spend), 1), conversions: round(sum(rows.map((row) => row.conversions))), leads: optionalSum(rows, "leads") };
   });
 
   return {
@@ -237,9 +320,10 @@ export function getMarketingSummary(context) {
     spend: round(sum(marketingRecords.map((record) => record.spend)), 2),
     revenue: round(sum(marketingRecords.map((record) => record.revenue)), 2),
     conversions: round(sum(marketingRecords.map((record) => record.conversions))),
+    leads: optionalSum(marketingRecords, "leads"),
     byChannel: byChannel.sort((left, right) => right.roiPct - left.roiPct),
-    topChannel: [...byChannel].sort((left, right) => right.roiPct - left.roiPct)[0] || null,
-    bottomChannel: [...byChannel].sort((left, right) => left.roiPct - right.roiPct)[0] || null,
+    topChannel: [...byChannel].filter((item) => item.roiPct !== null).sort((left, right) => right.roiPct - left.roiPct)[0] || null,
+    bottomChannel: [...byChannel].filter((item) => item.roiPct !== null).sort((left, right) => left.roiPct - right.roiPct)[0] || null,
   };
 }
 
@@ -263,6 +347,133 @@ export function getOperationsSummary(context) {
     onTimeDeliveryPct: round(average(operationsRecords.map((record) => record.onTimeDeliveryPct)), 1),
     byDepartment: byDepartment.sort((left, right) => right.defectRatePct - left.defectRatePct),
     highestDefectDepartment: [...byDepartment].sort((left, right) => right.defectRatePct - left.defectRatePct)[0] || null,
+    lowestUtilizationDepartment: [...byDepartment].sort((left, right) => left.utilizationPct - right.utilizationPct)[0] || null,
+  };
+}
+
+export function assessCrossDomainPriorities(context, summaries = {}) {
+  const signals = [];
+  const hr = summaries.hr || getEmployeeStatistics(context);
+  const sales = summaries.sales || getSalesSummary(context);
+  const finance = summaries.finance || getFinanceSummary(context);
+  const marketing = summaries.marketing || getMarketingSummary(context);
+  const operations = summaries.operations || getOperationsSummary(context);
+
+  if (hr.available) {
+    if (hr.highestAttritionDepartment) {
+      signals.push({
+        domain: "HR",
+        department: hr.highestAttritionDepartment.department,
+        metric: "attrition rate",
+        value: hr.highestAttritionDepartment.attritionRate,
+        unit: "%",
+        benchmark: `${hr.attritionRate}% company-wide`,
+        benchmarkSource: "active HR records, company-wide average",
+        classification: "relative_difference",
+        supportedConcern: hr.highestAttritionDepartment.attritionRate > hr.attritionRate,
+        calculationStatus: "verified",
+        evidence: `${hr.highestAttritionDepartment.department} has the highest attrition rate at ${hr.highestAttritionDepartment.attritionRate}% versus ${hr.attritionRate}% company-wide.`,
+      });
+    }
+    if (hr.lowestPerformanceDepartment) {
+      signals.push({
+        domain: "HR",
+        department: hr.lowestPerformanceDepartment.department,
+        metric: "performance rating",
+        value: hr.lowestPerformanceDepartment.performanceRating,
+        unit: "/5",
+        benchmark: `${hr.averagePerformanceRating}/5 company-wide`,
+        benchmarkSource: "active HR records, company-wide average",
+        classification: "relative_difference",
+        supportedConcern: hr.lowestPerformanceDepartment.performanceRating < hr.averagePerformanceRating,
+        calculationStatus: "verified",
+        evidence: `${hr.lowestPerformanceDepartment.department} has the lowest average performance rating at ${hr.lowestPerformanceDepartment.performanceRating}/5 versus ${hr.averagePerformanceRating}/5 company-wide.`,
+      });
+    }
+  }
+  if (sales.available) {
+    const belowTarget = (sales.byDepartment || []).filter((item) => item.attainmentPct < 100);
+    belowTarget.forEach((item) => signals.push({
+      domain: "Sales",
+      department: item.department,
+      metric: "target attainment",
+      value: item.attainmentPct,
+      unit: "%",
+      benchmark: "100% target",
+      severity: "benchmark",
+      benchmarkSource: "documented 100% sales target",
+      classification: "threshold_breach",
+      supportedConcern: true,
+      calculationStatus: "verified",
+      evidence: `${item.department} is at ${item.attainmentPct}% target attainment, below the 100% target.`,
+    }));
+  }
+  if (finance.available) {
+    (finance.byDepartment || []).filter((item) => item.netProfit < 0).forEach((item) => signals.push({
+      domain: "Finance",
+      department: item.department,
+      metric: "net profit",
+      value: item.netProfit,
+      unit: "currency",
+      benchmark: "0 break-even",
+      severity: "benchmark",
+      benchmarkSource: "0 currency break-even threshold",
+      classification: "threshold_breach",
+      supportedConcern: true,
+      calculationStatus: "verified",
+      evidence: `${item.department} reports net profit of ${formatCurrency(item.netProfit)}, below the 0 break-even benchmark.`,
+    }));
+  }
+  if (marketing.available) {
+    (marketing.byChannel || []).filter((item) => item.roiPct < 0).forEach((item) => signals.push({
+      domain: "Marketing",
+      department: item.channel,
+      metric: "ROI",
+      value: item.roiPct,
+      unit: "%",
+      benchmark: "0% break-even",
+      severity: "benchmark",
+      benchmarkSource: "0% ROI break-even threshold",
+      classification: "threshold_breach",
+      supportedConcern: true,
+      calculationStatus: "verified",
+      evidence: `${item.channel} has ${item.roiPct}% ROI, below the 0% break-even benchmark.`,
+    }));
+  }
+  if (operations.available) {
+    const highestDefect = operations.highestDefectDepartment;
+    if (highestDefect && Number.isFinite(Number(highestDefect.defectRatePct))
+      && Number.isFinite(Number(operations.defectRatePct))
+      && highestDefect.defectRatePct > operations.defectRatePct) {
+      signals.push({
+        domain: "Operations",
+        department: highestDefect.department,
+        metric: "defect rate",
+        value: highestDefect.defectRatePct,
+        unit: "%",
+        benchmark: `${operations.defectRatePct}% organization average`,
+        benchmarkSource: "active Operations records, organization average",
+        severity: "relative",
+        classification: "relative_difference",
+        supportedConcern: true,
+        calculationStatus: "verified",
+        evidence: `${highestDefect.department} has the highest defect rate at ${highestDefect.defectRatePct}% versus ${operations.defectRatePct}% organization-wide.`,
+      });
+    }
+  }
+
+  const benchmarkSignals = signals.filter((signal) => signal.severity === "benchmark" && signal.supportedConcern);
+  const relativeConcerns = signals.filter((signal) => signal.classification === "relative_difference" && signal.supportedConcern);
+  const primaryConcern = benchmarkSignals.length === 1 && relativeConcerns.length === 0 ? benchmarkSignals[0] : null;
+  const availableDomains = [hr, sales, finance, marketing, operations].filter((summary) => summary.available).length;
+
+  return {
+    available: signals.length > 0,
+    availableDomains,
+    signals,
+    primaryConcern,
+    selectionStatus: primaryConcern ? "selected_benchmark_signal" : signals.length ? "no_single_defensible_priority" : "insufficient_evidence",
+    limitation: "Metrics are not combined into a composite score because their definitions and units are not directly comparable. Benchmark breaches are shown separately from relative indicators.",
   };
 }
 
@@ -270,12 +481,45 @@ export function compareEmployeeAndSales(context, employeeStats, salesSummary) {
   if (!employeeStats?.available || !salesSummary?.available) {
     return { available: false, message: "Both HR and sales records are required for this comparison." };
   }
-  const salesByDepartment = new Map((salesSummary.byDepartment || []).map((item) => [item.department, item]));
+  const normalizeDepartment = (value) => String(value || "")
+    .toLowerCase()
+    .replace(/\b(department|division|team)\b/g, "")
+    .replace(/[^a-z0-9]/g, "");
+  const salesByDepartment = new Map(
+    (salesSummary.byDepartment || []).map((item) => [normalizeDepartment(item.department), item])
+  );
   const pairs = (employeeStats.departments || [])
-    .filter((department) => salesByDepartment.has(department.department))
-    .map((department) => ({ x: department.performanceRating, y: salesByDepartment.get(department.department).revenue, department: department.department }));
+    .filter((department) => salesByDepartment.has(normalizeDepartment(department.department)))
+    .map((department) => ({
+      x: department.performanceRating,
+      y: salesByDepartment.get(normalizeDepartment(department.department)).revenue,
+      department: department.department,
+    }));
 
-  return { available: true, correlation: calculateCorrelation(pairs), comparedDepartments: pairs.length };
+  if (pairs.length >= 3) {
+    return {
+      available: true,
+      correlation: calculateCorrelation(pairs),
+      comparedDepartments: pairs.length,
+      revenueSource: "Sales sheet",
+    };
+  }
+
+  const fallbackPairs = (employeeStats.departments || [])
+    .filter((department) => Number.isFinite(Number(department.revenueGenerated)))
+    .map((department) => ({
+      x: department.performanceRating,
+      y: department.revenueGenerated,
+      department: department.department,
+    }));
+
+  return {
+    available: true,
+    correlation: calculateCorrelation(fallbackPairs),
+    comparedDepartments: fallbackPairs.length,
+    revenueSource: fallbackPairs.length >= 3 ? "HR RevenueGenerated field" : "Sales sheet",
+    salesSheetComparedDepartments: pairs.length,
+  };
 }
 
 export function analyzeHrQuestion(context, message = "") {
@@ -299,11 +543,63 @@ export function analyzeHrQuestion(context, message = "") {
     };
   }
 
+  if (/\bhow many\b|\bcount\b|\bnumber of\b/i.test(msg) && (/\battrition\s*=\s*(yes|true)\b/i.test(msg) || /\bmarked as attrition\b/i.test(msg))) {
+    const attritionCount = employees.filter((employee) => employee.attrition === true).length;
+    return {
+      agent: "HR Agent",
+      available: true,
+      canAnswer: true,
+      intent: "hr_attrition_count",
+      metrics: { attritionCount, totalEmployees: stats.recordCount },
+      findings: [`${attritionCount} of ${stats.recordCount} HR records are marked as attrition = Yes.`],
+    };
+  }
+
+  if (/\b(hard[- ]working|hardest[- ]working|most dedicated|best worker|works hardest)\b/i.test(msg)) {
+    const performanceRows = employees.filter((employee) => Number.isFinite(Number(employee.performanceRating)));
+    if (!performanceRows.length) {
+      return {
+        agent: "HR Agent",
+        available: true,
+        canAnswer: false,
+        intent: "hr_subjective_employee_ranking",
+        unsupportedReason: "The dataset does not contain a defined productivity or performance indicator for a transparent proxy.",
+        findings: ["I cannot identify the hardest-working employee because the active dataset has no suitable defined productivity or performance indicator."],
+        metrics: { proxyAvailable: false },
+      };
+    }
+    const highestPerformance = Math.max(...performanceRows.map((employee) => Number(employee.performanceRating)));
+    const employeesByProxy = performanceRows
+      .filter((employee) => Number(employee.performanceRating) === highestPerformance)
+      .map((employee) => ({
+        employeeId: employee.employeeId || "Unknown",
+        name: employee.employeeName || employee.employeeId || "Employee",
+        department: employee.department || "Unknown",
+        performanceRating: Number(employee.performanceRating),
+      }));
+    return {
+      agent: "HR Agent",
+      available: true,
+      canAnswer: true,
+      intent: "hr_subjective_employee_ranking",
+      metrics: {
+        proxyAvailable: true,
+        proxyMetric: "performance rating",
+        proxyDefinition: "highest recorded performance rating",
+        employeesByProxy,
+      },
+      findings: [
+        `“Hard-working” is not directly measured. Using highest recorded performance rating as a transparent proxy, ${employeesByProxy.map((employee) => `${employee.name} (${employee.performanceRating}/5)`).join(", ")} ${employeesByProxy.length === 1 ? "ranks first" : "tie for first"}.`,
+      ],
+      caveats: ["A performance rating is a proxy, not proof of effort or hours worked."],
+    };
+  }
+
   if (/\b(attrition|turnover|leaving|left|resign|retention)\b/i.test(msg)) {
     const highestAttr = stats.highestAttritionDepartment;
     const deptList = (stats.departments || [])
       .sort((a, b) => b.attritionRate - a.attritionRate)
-      .map((d) => `${d.department}: ${d.attritionRate}% (${Math.round((d.attritionRate / 100) * d.employees)}/${d.employees} employees)`);
+      .map((d) => `${d.department}: ${d.attritionRate}% (${d.attritionCount}/${d.employees} employees)`);
 
     const findings = [
       `Overall company-wide attrition rate is ${stats.attritionRate}% across ${stats.recordCount} total employees.`,
@@ -320,6 +616,7 @@ export function analyzeHrQuestion(context, message = "") {
       intent: "hr_attrition",
       metrics: {
         totalEmployees: stats.recordCount,
+        attritionCount: employees.filter((employee) => employee.attrition === true).length,
         companyAttritionRate: stats.attritionRate,
         highestAttritionDepartment: highestAttr,
         departments: stats.departments,
@@ -329,18 +626,17 @@ export function analyzeHrQuestion(context, message = "") {
   }
 
   if (/\b(satisfaction|happy|morale|work-life|work life|balance)\b/i.test(msg)) {
-    const deptsBySat = [...(stats.departments || [])].sort((a, b) => b.satisfaction - a.satisfaction);
-    const topSat = deptsBySat[0];
-    const botSat = deptsBySat.at(-1);
+    const sortDirection = /\blowest|bottom|least|minimum\b/i.test(msg) ? "asc" : "desc";
+    const deptsBySat = [...(stats.departments || [])]
+      .filter((department) => department.satisfaction !== null)
+      .sort((a, b) => (sortDirection === "asc" ? a.satisfaction - b.satisfaction : b.satisfaction - a.satisfaction));
+    const selectedSat = deptsBySat[0];
 
     const findings = [
       `Average employee job satisfaction across the company is ${stats.averageSatisfaction} out of 5.`,
       `Average work-life balance rating is ${stats.averageWorkLifeBalance} out of 5.`,
     ];
-    if (topSat) findings.push(`${topSat.department} department has the highest average job satisfaction (${topSat.satisfaction}/5).`);
-    if (botSat && botSat.department !== topSat?.department) {
-      findings.push(`${botSat.department} department has the lowest average job satisfaction (${botSat.satisfaction}/5).`);
-    }
+    if (selectedSat) findings.push(`${selectedSat.department} department has the ${sortDirection === "asc" ? "lowest" : "highest"} average job satisfaction (${selectedSat.satisfaction}/5).`);
 
     return {
       agent: "HR Agent",
@@ -350,8 +646,15 @@ export function analyzeHrQuestion(context, message = "") {
       metrics: {
         averageSatisfaction: stats.averageSatisfaction,
         averageWorkLifeBalance: stats.averageWorkLifeBalance,
-        topSatisfactionDepartment: topSat,
-        lowestSatisfactionDepartment: botSat,
+        topSatisfactionDepartment: deptsBySat.find((department) => department.satisfaction === Math.max(...deptsBySat.map((item) => item.satisfaction))) || null,
+        lowestSatisfactionDepartment: deptsBySat.find((department) => department.satisfaction === Math.min(...deptsBySat.map((item) => item.satisfaction))) || null,
+        departments: deptsBySat,
+        selected: selectedSat,
+        metric: "satisfaction",
+        aggregation: "average",
+        grouping: "department",
+        sortDirection,
+        selectionRule: "extreme",
       },
       findings,
     };
@@ -381,6 +684,7 @@ export function analyzeHrQuestion(context, message = "") {
         lowestPerformanceDepartment: lowestPerf,
         highestPerformanceDepartment: highestPerf,
         performanceTrend: stats.performanceTrend,
+        departments: stats.departments,
       },
       findings,
     };
@@ -452,6 +756,58 @@ export function analyzeSalesQuestion(context, message = "") {
     };
   }
 
+  if (/\b(risk|risks|underperform|warning|attention)\b/i.test(msg)) {
+    const risks = [];
+    if (summary.bottomDepartment) {
+      risks.push(`${summary.bottomDepartment.department} has the lowest sales revenue at $${formatCurrency(summary.bottomDepartment.revenue)} and ${formatPercent(summary.bottomDepartment.attainmentPct)} target attainment.`);
+    }
+    if (summary.trend?.available && summary.trend.direction === "down") {
+      risks.push(`Recorded sales revenue is down ${Math.abs(summary.trend.changePct)}% versus the earlier available period.`);
+    }
+    if (!risks.length) {
+      risks.push(`No sales risk indicator exceeded the available evidence thresholds; total revenue is $${formatCurrency(summary.totalRevenue)} with ${formatPercent(summary.targetAttainmentPct)} target attainment.`);
+    }
+    return {
+      agent: "Sales Agent",
+      available: true,
+      canAnswer: true,
+      intent: "sales_risk",
+      metrics: { totalRevenue: summary.totalRevenue, targetAttainmentPct: summary.targetAttainmentPct, bottomDepartment: summary.bottomDepartment, trend: summary.trend },
+      findings: risks,
+      caveats: ["These are observed sales indicators, not proof of causation."],
+    };
+  }
+
+  if (/\b(month|monthly|period|quarter|week|weekly)\b/i.test(msg) && /\b(target|attainment|achievement|quota|kpi)\b/i.test(msg)) {
+    const monthly = calculateMonthlyTargetAchievement(sales);
+    if (!monthly.available) {
+      return {
+        agent: "Sales Agent",
+        available: true,
+        canAnswer: false,
+        intent: "sales_monthly_target_achievement",
+        unsupportedReason: "No valid month has both sales revenue and a positive target.",
+        findings: ["Monthly target achievement cannot be calculated because no valid month has both sales revenue and a positive target."],
+        metrics: monthly,
+      };
+    }
+    return {
+      agent: "Sales Agent",
+      available: true,
+      canAnswer: true,
+      intent: "sales_monthly_target_achievement",
+      metrics: monthly,
+      findings: [
+        `${monthly.highestMonth.month} had the highest sales target achievement at ${monthly.highestMonth.achievementPct}% (${formatCurrency(monthly.highestMonth.revenue)} revenue against ${formatCurrency(monthly.highestMonth.target)} target).`,
+      ],
+      evidence: monthly.months,
+      caveats: [
+        "Repeated target values within a department and month were counted once to avoid double-counting transaction-level target copies.",
+        ...(monthly.excludedRows ? [`${monthly.excludedRows} records were excluded because their date, revenue, or target was missing or invalid.`] : []),
+      ],
+    };
+  }
+
   if (/\b(region|regional|geography|location|territory|zone|south|north|east|west)\b/i.test(msg)) {
     const hasRegionData = sales.some((r) => Boolean(String(r.region || "").trim()));
     if (!hasRegionData) {
@@ -462,7 +818,7 @@ export function analyzeSalesQuestion(context, message = "") {
         unsupportedReason: "The active dataset does not contain populated region data in sales records.",
         findings: [
           "The active dataset does not contain regional sales breakdown data (the 'region' field is not populated).",
-          `However, total sales revenue across all departments is $${formatCurrency(summary.totalRevenue)} with ${summary.targetAttainmentPct}% target attainment.`,
+          `However, total sales revenue across all departments is $${formatCurrency(summary.totalRevenue)} with ${formatPercent(summary.targetAttainmentPct)} target attainment.`,
         ],
         metrics: { totalRevenue: summary.totalRevenue, byDepartment: summary.byDepartment },
       };
@@ -533,7 +889,7 @@ export function analyzeSalesQuestion(context, message = "") {
     const topDept = summary.topDepartment;
     const botDept = summary.bottomDepartment;
     const findings = [
-      `Total sales revenue across all ${summary.recordCount} sales records is $${formatCurrency(summary.totalRevenue)} against a target of $${formatCurrency(summary.totalTarget)} (${summary.targetAttainmentPct}% target attainment).`,
+      `Total sales revenue across all ${summary.recordCount} sales records is $${formatCurrency(summary.totalRevenue)} against a target of $${formatCurrency(summary.totalTarget)} (${formatPercent(summary.targetAttainmentPct)} target attainment).`,
     ];
     if (topDept) {
       findings.push(`${topDept.department} department generated the highest sales revenue ($${formatCurrency(topDept.revenue)}, ${topDept.attainmentPct}% target attainment).`);
@@ -556,7 +912,7 @@ export function analyzeSalesQuestion(context, message = "") {
   }
 
   const defaultFindings = [
-    `Total sales revenue is $${formatCurrency(summary.totalRevenue)} across ${summary.recordCount} records, with ${summary.targetAttainmentPct}% target attainment.`,
+    `Total sales revenue is $${formatCurrency(summary.totalRevenue)} across ${summary.recordCount} records, with ${formatPercent(summary.targetAttainmentPct)} target attainment.`,
   ];
   if (summary.topDepartment) defaultFindings.push(`${summary.topDepartment.department} department generated the highest sales revenue ($${formatCurrency(summary.topDepartment.revenue)}).`);
   if (summary.trend?.available) defaultFindings.push(`Revenue trend is ${summary.trend.direction} by ${Math.abs(summary.trend.changePct)}%.`);
@@ -717,12 +1073,136 @@ export function analyzeMarketingQuestion(context, message = "") {
     };
   }
 
+  if (/\b(lead|leads)\b/i.test(msg) && !/\b(channel|source)\b/i.test(msg)) {
+    const records = context.marketingRecords || [];
+    const leadIdField = records.some((record) => hasOwnValue(record, "leadId"))
+      ? "leadId"
+      : records.some((record) => hasOwnValue(record, "lead_id")) ? "lead_id" : null;
+    const validLeadIds = leadIdField
+      ? records.map((record) => String(record[leadIdField]).trim()).filter(Boolean)
+      : [];
+    const requestsDistinct = /\b(distinct|unique)\b/i.test(msg);
+    const requestsRecordCount = /\b(record|records|row|rows)\b/i.test(msg) && !/\b(total|sum)\b/i.test(msg);
+    const recordsWithLeadField = records.filter((record) => hasOwnValue(record, "leads") && Number.isFinite(Number(record.leads)));
+    if (requestsDistinct && leadIdField && validLeadIds.length) {
+      const leadCount = new Set(validLeadIds).size;
+      return {
+        agent: "Marketing Agent",
+        available: true,
+        canAnswer: true,
+        intent: "marketing_lead_count",
+        metrics: {
+          leadCount,
+          metric: "leads",
+          aggregation: "distinct_count",
+          sourceColumn: leadIdField,
+          recordsIncluded: validLeadIds.length,
+          recordCount: summary.recordCount,
+          validationStatus: "verified",
+        },
+        findings: [`${leadCount} distinct leads were identified across ${validLeadIds.length} marketing records.`],
+        caveats: ["Distinct lead identifiers were counted; repeated identifiers were counted once."],
+      };
+    }
+    if (requestsRecordCount && !recordsWithLeadField.length && records.length) {
+      const leadRecords = records.filter((record) => hasOwnValue(record, "leadId") || hasOwnValue(record, "lead_id"));
+      if (leadRecords.length) {
+        return {
+          agent: "Marketing Agent",
+          available: true,
+          canAnswer: true,
+          intent: "marketing_lead_count",
+          metrics: {
+            leadCount: leadRecords.length,
+            metric: "lead records",
+            aggregation: "count",
+            sourceColumn: leadIdField || "marketingRecords",
+            recordsIncluded: leadRecords.length,
+            recordCount: summary.recordCount,
+            validationStatus: "verified",
+          },
+          findings: [`${leadRecords.length} marketing records represent individual leads.`],
+          caveats: ["The result counts records with a valid lead identifier."],
+        };
+      }
+    }
+    if (!recordsWithLeadField.length) {
+      return {
+        agent: "Marketing Agent",
+        available: true,
+        canAnswer: false,
+        intent: "marketing_lead_count",
+        unsupportedReason: "The active dataset does not contain a valid leads field in marketing records.",
+        findings: ["Lead count cannot be determined because no valid leads values are present in the active marketing records."],
+        metrics: {
+          metric: "leads",
+          aggregation: requestsDistinct ? "distinct_count" : "sum",
+          sourceColumn: "leads",
+          recordCount: summary.recordCount,
+          validationStatus: "unsupported",
+        },
+      };
+    }
+    const leadCount = round(sum(recordsWithLeadField.map((record) => record.leads)));
+    return {
+      agent: "Marketing Agent",
+      available: true,
+      canAnswer: true,
+      intent: "marketing_lead_count",
+      metrics: {
+        leadCount,
+        metric: "leads",
+        aggregation: "sum",
+        sourceColumn: "leads",
+        recordsIncluded: recordsWithLeadField.length,
+        recordCount: summary.recordCount,
+        validationStatus: "verified",
+      },
+      findings: [`${leadCount} leads were generated across ${recordsWithLeadField.length} marketing records with valid lead values.`],
+      evidence: recordsWithLeadField.map((record) => ({ date: record.marketingDate, channel: record.channel, leads: Number(record.leads) })),
+      caveats: ["The result is a sum of valid record-level leads values; missing or invalid lead values are excluded."],
+    };
+  }
+
   if (/\b(channel|channels|lead|leads|channel ROI|source)\b/i.test(msg)) {
+    if (/\b(channel|channels)\b/i.test(msg) && !context.marketingRecords.some((record) => String(record.channel || "").trim())) {
+      return {
+        agent: "Marketing Agent",
+        available: true,
+        canAnswer: false,
+        intent: "marketing_channel_revenue_ranking",
+        unsupportedReason: "The active dataset does not contain a populated marketing channel field.",
+        findings: ["Marketing channel analysis cannot be calculated because no populated channel values are available."],
+        metrics: { recordCount: summary.recordCount },
+      };
+    }
     const topChannel = summary.topChannel;
     const botChannel = summary.bottomChannel;
+    const asksRevenue = /\b(highest|lowest|top|bottom|most|least)\b/i.test(msg) && /\brevenue\b/i.test(msg);
+    const byRevenue = [...summary.byChannel].sort((left, right) => right.revenue - left.revenue);
+    const revenueWinner = asksRevenue ? (/\blowest|bottom|least\b/i.test(msg) ? byRevenue.at(-1) : byRevenue[0]) : null;
     const findings = [
       `Total marketing spend is $${formatCurrency(summary.spend)} generating $${formatCurrency(summary.revenue)} attributed revenue and ${summary.conversions} conversions.`,
     ];
+    if (asksRevenue && revenueWinner) {
+      findings.unshift(`${revenueWinner.channel} generated the ${/\blowest|bottom|least\b/i.test(msg) ? "lowest" : "highest"} marketing revenue at $${formatCurrency(revenueWinner.revenue)}.`);
+      return {
+        agent: "Marketing Agent",
+        available: true,
+        canAnswer: true,
+        intent: "marketing_channel_revenue_ranking",
+        metrics: {
+          byChannel: byRevenue,
+          selected: revenueWinner,
+          metric: "revenue",
+          aggregation: "sum",
+          grouping: "channel",
+          sortDirection: /\blowest|bottom|least\b/i.test(msg) ? "asc" : "desc",
+          selectionRule: "extreme",
+        },
+        findings,
+      };
+    }
     if (topChannel) {
       findings.push(`${topChannel.channel} is the best performing marketing channel with ${topChannel.roiPct}% ROI ($${formatCurrency(topChannel.revenue)} revenue on $${formatCurrency(topChannel.spend)} spend).`);
     }
@@ -794,16 +1274,16 @@ export function analyzeOperationsQuestion(context, message = "") {
 
   if (/\b(bottleneck|bottlenecks|efficiency|efficient|lowest|defect|defects|defect rate|utilization|downtime|delivery|cycle time)\b/i.test(msg)) {
     const highestDefectDept = summary.highestDefectDepartment;
-    const deptsByUtil = [...(summary.byDepartment || [])].sort((a, b) => a.utilizationPct - b.utilizationPct);
-    const lowestUtilDept = deptsByUtil[0];
+    const lowestUtilDept = summary.lowestUtilizationDepartment;
+    const asksEfficiency = /\befficien|lowest utilization|capacity utilization\b/i.test(msg);
 
     const findings = [
       `Average operational metrics across the organization: ${summary.utilizationPct}% utilization, ${summary.defectRatePct}% defect rate, and ${summary.onTimeDeliveryPct}% on-time delivery.`,
     ];
-    if (highestDefectDept) {
+    if (highestDefectDept && !asksEfficiency) {
       findings.push(`${highestDefectDept.department} has the highest average defect rate at ${highestDefectDept.defectRatePct}% (with ${highestDefectDept.downtimeMinutes} total downtime minutes).`);
     }
-    if (lowestUtilDept && lowestUtilDept.department !== highestDefectDept?.department) {
+    if (lowestUtilDept && (asksEfficiency || lowestUtilDept.department !== highestDefectDept?.department)) {
       findings.push(`${lowestUtilDept.department} has the lowest average capacity utilization at ${lowestUtilDept.utilizationPct}%.`);
     }
 
@@ -818,6 +1298,7 @@ export function analyzeOperationsQuestion(context, message = "") {
         onTimeDeliveryPct: summary.onTimeDeliveryPct,
         highestDefectDepartment: highestDefectDept,
         lowestUtilizationDepartment: lowestUtilDept,
+        requestedIndicator: asksEfficiency ? "utilizationPct" : "defectRatePct",
       },
       findings,
     };
@@ -837,4 +1318,3 @@ export function analyzeOperationsQuestion(context, message = "") {
     findings: defaultFindings,
   };
 }
-
