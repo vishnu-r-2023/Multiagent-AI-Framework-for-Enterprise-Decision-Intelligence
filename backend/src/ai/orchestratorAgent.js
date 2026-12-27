@@ -7,8 +7,8 @@ import {
   runOperationsAgent,
   runSalesAgent,
 } from "./agents/specialistAgents.js";
-import { getOllamaStatus } from "./ollamaClient.js";
-import { getActiveDatasetContext } from "./tools/analyticsTools.js";
+import { createFinalAnswer, getOllamaStatus } from "./ollamaClient.js";
+import { getActiveDatasetContext, lookupEmployeeRecord } from "./tools/analyticsTools.js";
 
 const KEYWORDS = {
   hr: /\bhr\b|employee|employees|people|workforce|attrition|turnover|satisfaction|job role|staff|talent|salary|income|compensation|work-life|attendance|absent|late|payroll|performance rating|performance|rating/i,
@@ -66,6 +66,7 @@ const TASK_PATTERNS = [
 
 export function classifyOperation(message = "") {
   const text = String(message).toLowerCase();
+  if (/\b(?:employee\s*(?:id\s*)?:?\s*)?(?:employee|emp|e)[-_]?\d{3,}\b/i.test(text)) return "employee_lookup";
   if (/\b(employee|staff|worker|people)\b.*\b(best|highest|top|lowest|worst|rank|hard[- ]working|hardest[- ]working)|\b(best|highest|top|lowest|worst|hard[- ]working|hardest[- ]working)\b.*\b(employee|staff|worker|people)\b/i.test(text)) return "employee_ranking";
   if (/\b(month|monthly|period|quarter|weekly|week)\b/i.test(text) && /\b(target|attainment|achievement|quota|kpi)\b/i.test(text)) return "monthly_target_achievement";
   if (/\b(month|monthly|period|quarter|weekly|week)\b/i.test(text) && /\b(highest|lowest|trend|over time|compare)\b/i.test(text)) return "periodic_aggregation";
@@ -82,11 +83,21 @@ export function classifyOperation(message = "") {
 
 const getTask = (message) => {
   const operation = classifyOperation(message);
-  if (/\b(needs?\s+the\s+most\s+attention|biggest\s+business\s+problem|where\s+are\s+we\s+underperforming|management\s+focus|focus\s+on\s+first|greatest\s+risk|biggest\s+business\s+risks?|most\s+important\s+issues?|priority|prioritize)\b/i.test(message)
+  if (/\b(executive summary|business overview|organization summary|summary of my organization)\b/i.test(message)) return "executive summary";
+  if (/\b(risk|risks|exposure|vulnerability|warning sign)\b/i.test(message)) return "risk identification";
+  if (/\b(which\s+)?department\b.*\b(needs?\s+the\s+most\s+attention|most\s+attention|attention)\b/i.test(message)
+    || /\bwhich department needs? the most attention\b/i.test(message)) return "department prioritization";
+  if (/\b(analy[sz]e|analysis of|analyze the)\b.*\b(sales|finance|marketing|operations?|hr|employee)\b.*\b(performance|results?|metrics?)?\b/i.test(message)
+    || /\b(sales|finance|marketing|operations?|hr)\s+(performance|analysis)\b/i.test(message)) {
+    const domain = message.match(/\b(sales|finance|marketing|operations?|hr)\b/i)?.[1]?.toLowerCase();
+    return domain === "sales" ? "sales analysis" : domain === "finance" ? "finance analysis" : domain === "marketing" ? "marketing analysis" : domain?.startsWith("operation") ? "operations analysis" : "HR analysis";
+  }
+  if (/\b(needs?\s+the\s+most\s+attention|biggest\s+business\s+problem|where\s+are\s+we\s+underperforming|management\s+focus|focus\s+on\s+first|most\s+important\s+issues?|priority|prioritize)\b/i.test(message)
     && !/\b(sales|revenue|finance|profit|expense|marketing|campaign|operations?|employee|attrition|satisfaction)\b/i.test(message)) {
     return "business prioritization";
   }
   return {
+    employee_lookup: "employee lookup",
     employee_ranking: "ranking",
     group_ranking: "ranking",
     monthly_target_achievement: "aggregation",
@@ -99,7 +110,7 @@ const getTask = (message) => {
 };
 
 const getDomain = (message, intent) => {
-  if (intent === "cross_domain" || intent === "business_prioritization") return "Cross-domain";
+  if (["cross_domain", "business_prioritization", "department_prioritization", "risk_analysis"].includes(intent)) return "Cross-domain";
   if (intent === "executive") return "General";
   return { hr: "HR", sales: "Sales", finance: "Finance", marketing: "Marketing", operations: "Operations" }[intent] || "General";
 };
@@ -113,6 +124,7 @@ const applyDateFilters = (context, queryPlan) => {
   if (!years.length) return context;
   const dateFields = {
     employees: "snapshotDate",
+    hrMonthlyRecords: "Period",
     salesRecords: "salesDate",
     financeRecords: "financeDate",
     marketingRecords: "marketingDate",
@@ -133,6 +145,12 @@ export function buildQueryPlan(message, context = {}, history = [], intent = det
   const question = String(message || "").trim();
   const operation = classifyOperation(question);
   const task = getTask(question);
+  const tasks = decomposeQuestion(question).map((taskQuestion) => ({
+    question: taskQuestion,
+    operation: classifyOperation(taskQuestion),
+    intent: detectIntent(taskQuestion),
+    task: getTask(taskQuestion),
+  }));
   const domain = getDomain(question, intent);
   const text = question.toLowerCase();
   const metricPatterns = [
@@ -158,6 +176,7 @@ export function buildQueryPlan(message, context = {}, history = [], intent = det
   if (operation === "monthly_target_achievement") {
     metrics.splice(0, metrics.length, "sales target achievement percentage");
   }
+  const employeeId = question.match(/\b(?:employee\s*(?:id\s*)?:?\s*)?((?:EMPLOYEE|EMP|E)[-_]?\d{3,})\b/i)?.[1]?.toUpperCase() || null;
   const dimensions = [];
   if (/\bdepartment|team|business unit\b/.test(text)) dimensions.push("department");
   if (/\bchannel|channels\b/.test(text)) dimensions.push("channel");
@@ -196,6 +215,8 @@ export function buildQueryPlan(message, context = {}, history = [], intent = det
     domain,
     task,
     operation,
+    entities: { employeeId },
+    tasks,
     metrics,
     dimensions,
     relevantDatasetColumns,
@@ -223,29 +244,48 @@ export function buildQueryPlan(message, context = {}, history = [], intent = det
   };
 }
 
+// Split explicit clauses only; do not split arbitrary uses of “and” inside a
+// metric, department, or category name.
+export function decomposeQuestion(message = "") {
+  const question = String(message || "").trim();
+  if (!question) return [];
+  const clauses = question
+    .replace(/\?\s*/g, ";")
+    .split(/;\s*|\s+and\s+(?=(?:what|which|who|how|why|compare|identify|recommend|show|calculate|tell|give)\b)|,\s*(?=(?:what|which|who|how|why|compare|identify|recommend|show|calculate|tell|give)\b)/i)
+    .map((part) => part.trim().replace(/^(?:and\s+|also\s+)/i, "").replace(/[?.!]+$/, "").trim())
+    .filter(Boolean);
+  return clauses.length ? clauses : [question];
+}
+
 export function detectIntent(message) {
   const text = String(message || "").trim();
   if (!text) return "ambiguous";
   const lower = text.toLowerCase();
+  if (/\b(?:employee\s*(?:id\s*)?:?\s*)?(?:employee|emp|e)[-_]?\d{3,}\b/i.test(text)) return "hr";
 
   if (/^\s*how\s+is\s+performance\??\s*$/i.test(text)) return "ambiguous";
-  if (/\b(needs?\s+the\s+most\s+attention|biggest\s+business\s+problem|where\s+are\s+we\s+underperforming|management\s+focus|focus\s+on\s+first|greatest\s+risk|biggest\s+business\s+risks?|most\s+important\s+issues?|priority|prioritize)\b/i.test(lower)
-    && !/\b(sales|revenue|finance|profit|expense|marketing|campaign|operations?|employee|attrition|satisfaction)\b/i.test(lower)) {
-    return "business_prioritization";
-  }
   if (/\b(executive summary|overall business performance|organization summary|business performance|summary of.*business|give me an executive summary|business performance summary)\b/i.test(text)) {
     return "executive";
   }
+  if (/\b(risk|risks|exposure|vulnerability|warning sign)\b/i.test(lower)) return "risk_analysis";
+  if (/\bwhich department needs? the most attention\b|\bdepartment\b.*\bneeds?\s+attention\b/i.test(lower)) return "department_prioritization";
+  if (/\b(needs?\s+the\s+most\s+attention|biggest\s+business\s+problem|where\s+are\s+we\s+underperforming|management\s+focus|focus\s+on\s+first|most\s+important\s+issues?|priority|prioritize)\b/i.test(lower)
+    && !/\b(sales|revenue|finance|profit|expense|marketing|campaign|operations?|employee|attrition|satisfaction)\b/i.test(lower)) return "business_prioritization";
 
   const categoryPatterns = [
     { domain: "hr", pattern: /\bhr\b|employee|employees|workforce|attrition|turnover|satisfaction|job role|salary|income|payroll|performance rating|employee performance|rating/ },
-    { domain: "sales", pattern: /sales|revenue|region|territory|target|attainment|product|orders|pipeline/ },
+    { domain: "sales", pattern: /sales|revenue|region|territory|target|attainment|product|orders|pipeline|customer lifetime value|customer acquisition cost/ },
     { domain: "finance", pattern: /finance|expenses?|profit|margin|budget|cost|spending|net profit/ },
     { domain: "marketing", pattern: /marketing|campaign|channel|conversion|lead|roi|spend|clicks|impressions|visitors/ },
     { domain: "operations", pattern: /operations?|efficiency|bottleneck|utilization|defect|delivery|inventory|downtime|cycle time|capacity/ },
   ];
 
   const matches = categoryPatterns.filter(({ pattern }) => pattern.test(lower)).map(({ domain }) => domain);
+  if (/\b(marketing|campaign|channel|attribution|leads?)\b/i.test(lower)
+    && !/\b(sales|sales records?|sales performance|sales department)\b/i.test(lower)) {
+    const salesIndex = matches.indexOf("sales");
+    if (salesIndex >= 0 && /\brevenue\b/i.test(lower)) matches.splice(salesIndex, 1);
+  }
   if (matches.length > 1) return "cross_domain";
 
   const explicitDomain = lower.match(/\b(sales|revenue|marketing|campaign|finance|profit|expense|operations?|operational|employee|employees|hr|workforce|attrition)\b/);
@@ -257,7 +297,7 @@ export function detectIntent(message) {
             : "hr";
     return domain;
   }
-  if (!matches.length && /\b(risk|risks|underperform|business problem|attention)\b/i.test(lower)) {
+  if (!matches.length && /\b(underperform|business problem|attention)\b/i.test(lower)) {
     return "business_prioritization";
   }
   if (!matches.length) return "ambiguous";
@@ -280,6 +320,8 @@ export function selectAgents(message, context, intent) {
   const hasMarketing = Boolean(context.marketingRecords?.length);
   const hasOps = Boolean(context.operationsRecords?.length);
 
+  if (classifyOperation(message) === "employee_lookup") return ["HR Agent"];
+
   const domainMatches = matchDomains(message);
   const matchedDomains = Object.entries(domainMatches)
     .filter(([, value]) => value > 0)
@@ -296,7 +338,7 @@ export function selectAgents(message, context, intent) {
     addIfData("Marketing Agent", hasMarketing, true);
   } else if (intent === "operations") {
     addIfData("Operations Agent", hasOps, true);
-  } else if (intent === "cross_domain" || intent === "executive" || intent === "business_prioritization") {
+  } else if (["cross_domain", "executive", "business_prioritization", "department_prioritization", "risk_analysis"].includes(intent)) {
     if (matchedDomains.includes("hr")) addIfData("HR Agent", hasHr, true);
     if (matchedDomains.includes("sales")) addIfData("Sales Agent", hasSales, true);
     if (matchedDomains.includes("finance")) addIfData("Finance Agent", hasFinance, true);
@@ -329,7 +371,7 @@ export function selectAgents(message, context, intent) {
   return selected;
 }
 
-export function validateResponse({ answer, message, findings, queryPlan = {} }) {
+export function validateResponse({ answer, message, findings, queryPlan = {}, referenceAnswer = "" }) {
   if (!answer || typeof answer !== "string") {
     return { valid: false, reason: "Response answer is empty." };
   }
@@ -342,6 +384,32 @@ export function validateResponse({ answer, message, findings, queryPlan = {} }) 
   ];
   if (answer.includes(genericBoilerplate) || genericPatterns.some((pattern) => pattern.test(answer))) {
     return { valid: false, reason: "Response contained static generic boilerplate." };
+  }
+
+  const numericTokens = (value) => String(value || "").match(/(?<![\w])\$?\d[\d,]*(?:\.\d+)?%?(?![\w])/g) || [];
+  const normalizeNumber = (value) => {
+    const numeric = Number(value.replace(/[$,%]/g, "").replace(/,/g, ""));
+    return Number.isFinite(numeric) ? String(numeric) : value;
+  };
+  const findingNumbers = [...numericTokens(JSON.stringify(findings)), ...numericTokens(referenceAnswer)];
+  const supportedNumbers = new Set([...findingNumbers, ...numericTokens(message)].map(normalizeNumber));
+  const answerWithoutTableRanks = answer.replace(/\|\s*\d+\s*\|/g, "||");
+  const inventedNumber = findingNumbers.length
+    ? numericTokens(answerWithoutTableRanks).find((value) => !supportedNumbers.has(normalizeNumber(value)))
+    : null;
+  if (inventedNumber) return { valid: false, reason: `Response included an unverified numeric value (${inventedNumber}).` };
+
+  // Verify that a combined answer mentions the requested metric from every
+  // decomposed task; a response about only one part must not pass validation.
+  if (Array.isArray(queryPlan.tasks) && queryPlan.tasks.length > 1) {
+    const answerText = answer.toLowerCase();
+    const concepts = ["attrition", "turnover", "satisfaction", "performance", "revenue", "sales", "expenses", "expense", "profit", "margin", "budget", "campaign", "channel", "leads", "lead", "conversion", "roi", "efficiency", "defect", "utilization", "delivery", "target", "attainment", "employee", "workforce"];
+    const omittedTask = queryPlan.tasks.find((task) => {
+      const expected = concepts.filter((concept) => new RegExp(`\\b${concept}\\b`, "i").test(task.question));
+      return expected.length && !expected.some((concept) => new RegExp(`\\b${concept}\\b`, "i").test(answerText));
+    });
+    if (omittedTask) return { valid: false, reason: `Response omitted the requested analysis for: ${omittedTask.question}` };
+    return { valid: true };
   }
 
   const normalizedQuestion = String(message || "").toLowerCase();
@@ -375,8 +443,19 @@ export function validateResponse({ answer, message, findings, queryPlan = {} }) 
     return { valid: false, reason: "Comparison response omitted the correlation result." };
   }
 
-  if (queryPlan.task === "business prioritization" && !(/overall assessment/i.test(answer) && /evidence/i.test(answer))) {
-    return { valid: false, reason: "Prioritization response omitted its assessment or evidence section." };
+  if (["business prioritization", "risk identification"].includes(queryPlan.task) && !(/(?:overall|executive) assessment/i.test(answer) && /evidence/i.test(answer))) {
+    return { valid: false, reason: "Risk response omitted its assessment or evidence section." };
+  }
+  if (queryPlan.task === "executive summary") {
+    const requiredSections = ["Executive Summary", "Key Metrics", "Key Findings", "Recommendations"];
+    const missingSection = requiredSections.find((heading) => !answer.toLowerCase().includes(heading.toLowerCase()));
+    if (missingSection) return { valid: false, reason: `Executive summary omitted the ${missingSection} section.` };
+    if (referenceAnswer) {
+      const expectedNumbers = new Set(numericTokens(referenceAnswer).map(normalizeNumber));
+      const returnedNumbers = new Set(numericTokens(answer).map(normalizeNumber));
+      const omittedValue = [...expectedNumbers].find((value) => !returnedNumbers.has(value));
+      if (omittedValue) return { valid: false, reason: `Executive summary omitted a verified metric value (${omittedValue}).` };
+    }
   }
   if (queryPlan.task === "ranking" && findings.some((finding) => finding?.data?.byDepartment || finding?.data?.byRegion) && !/\|/.test(answer)) {
     return { valid: false, reason: "Ranking response omitted a structured ranking." };
@@ -420,8 +499,8 @@ export function validateResponse({ answer, message, findings, queryPlan = {} }) 
 }
 
 const buildGroundedFallback = (message, findings = []) => {
-  const evidence = findings.flatMap((finding) => finding?.evidence || finding?.findings || []).filter(Boolean).slice(0, 6);
-  return `I could not safely format a complete answer to **${message}**. The verified evidence available is:\n\n${asList(evidence.length ? evidence : ["No verified evidence was returned by the selected analytics."])}\n\nNo additional conclusion was added.`;
+  const evidence = findings.flatMap((finding) => finding?.findings || []).filter(Boolean).slice(0, 10);
+  return `## Analysis of your question\n\n**${message}**\n\n${asList(evidence.length ? evidence : ["The selected analytics did not return verified findings for this request."])}`;
 };
 
 export function normalizeFollowUpQuestion(message, history = []) {
@@ -458,20 +537,30 @@ export function normalizeFollowUpQuestion(message, history = []) {
   return `${current} Previous context: ${lastQuestionText}`;
 }
 
-export async function runAiOrchestration({ userId, message, history = [] }) {
+export async function runAiOrchestration({ userId, message, history = [] }, dependencies = {}) {
   const requestId = `req_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
   const effectiveMessage = normalizeFollowUpQuestion(message, history);
 
-  const [context, ollama] = await Promise.all([getActiveDatasetContext(userId), getOllamaStatus()]);
+  const [context, ollama] = await Promise.all([
+    (dependencies.getActiveDatasetContext || getActiveDatasetContext)(userId),
+    (dependencies.getOllamaStatus || getOllamaStatus)(),
+  ]);
 
   if (!context.hasDataset) {
     return {
       success: true,
-      answer: "## Executive Summary\nNo active dataset is available for data-driven analysis. Upload and select a dataset first.\n\n## Key Findings\n- Insufficient data is available to determine this.\n\n## Recommendations\n- Upload a CSV or enterprise XLSX dataset, then ask your question again.",
+      answer: `## Analysis unavailable\n\nI can’t answer **${effectiveMessage}** because no active dataset is available. Upload and activate a dataset, then submit the question again.`,
       agentsUsed: ["Orchestrator Agent", "Executive Insight Agent"],
       insights: ["No active dataset is available."],
       recommendations: ["Upload and select a dataset before requesting data-driven analysis."],
-      metadata: { requestId, aiStatus: ollama.status, provider: ollama.provider, model: ollama.model, dataset: null, localInterpretation: null },
+      metadata: {
+        requestId, aiStatus: ollama.status, provider: ollama.provider, model: ollama.model, dataset: null, localInterpretation: null,
+        actualAgents: [
+          { agent: "Orchestrator Agent", selected: true, status: "completed", resultIncludedInSynthesis: true, validationStatus: "verified" },
+          ...["HR Agent", "Sales Agent", "Finance Agent", "Marketing Agent", "Operations Agent", "Data Analyst Agent"].map((agent) => ({ agent, selected: false, status: "skipped", skipReason: "No active dataset is available.", resultIncludedInSynthesis: false, validationStatus: "not_run" })),
+          { agent: "Executive Insight Agent", selected: true, status: "completed_with_warnings", resultIncludedInSynthesis: true, validationStatus: "partial" },
+        ],
+      },
     };
   }
 
@@ -495,7 +584,14 @@ export async function runAiOrchestration({ userId, message, history = [] }) {
       agentsUsed: ["Orchestrator Agent"],
       insights: ["Question requires domain specification."],
       recommendations: [],
-      metadata: { requestId, aiStatus: ollama.status, provider: ollama.provider, model: ollama.model, dataset: context.dataset, queryPlan },
+      metadata: {
+        requestId, aiStatus: ollama.status, provider: ollama.provider, model: ollama.model, dataset: context.dataset, queryPlan,
+        actualAgents: [
+          { agent: "Orchestrator Agent", selected: true, status: "completed", resultIncludedInSynthesis: true, validationStatus: "verified" },
+          ...["HR Agent", "Sales Agent", "Finance Agent", "Marketing Agent", "Operations Agent", "Data Analyst Agent"].map((agent) => ({ agent, selected: false, status: "skipped", skipReason: "The question needs clarification before analysis.", resultIncludedInSynthesis: false, validationStatus: "not_run" })),
+          { agent: "Executive Insight Agent", selected: false, status: "skipped", skipReason: "Clarification is needed before generating an answer.", resultIncludedInSynthesis: false, validationStatus: "not_run" },
+        ],
+      },
     };
   }
 
@@ -529,34 +625,163 @@ export async function runAiOrchestration({ userId, message, history = [] }) {
     "Operations Agent": runOperationsAgent,
   };
 
-  const findings = selectedAgents.map((name) => executors[name](analysisContext, effectiveMessage, requestTrace));
+  const taskRoutes = queryPlan.tasks.map((task) => ({
+    ...task,
+    agents: selectAgents(task.question, analysisContext, task.intent),
+  }));
+  const findings = [];
+  const routes = taskRoutes.length > 1
+    ? taskRoutes.flatMap((task) => task.agents.map((name) => ({ task: task.question, name, question: task.question })))
+    : selectedAgents.map((name) => ({ task: null, name, question: effectiveMessage }));
+  for (const route of routes) {
+    try {
+      const routeEmployeeId = route.question.match(/\b(?:employee\s*(?:id\s*)?:?\s*)?((?:EMPLOYEE|EMP|E)[-_]?\d{3,})\b/i)?.[1]?.toUpperCase();
+      if (route.name === "HR Agent" && routeEmployeeId) {
+        const lookup = await (dependencies.lookupEmployeeRecord || lookupEmployeeRecord)(userId, context, routeEmployeeId);
+        const finding = lookup.status === "found"
+          ? {
+            agent: "HR Agent", available: true, canAnswer: true, intent: "employee_lookup", data: lookup,
+            findings: [
+              `Employee ${lookup.employeeId} is present in the active dataset${lookup.department ? ` in ${lookup.department}` : ""}${lookup.region ? ` (${lookup.region} region)` : ""}.`,
+              ...[["Job role", lookup.jobRole], ["Performance rating", lookup.performanceRating], ["Job satisfaction", lookup.jobSatisfaction], ["Monthly income", lookup.monthlyIncome], ["Attrition this month", lookup.attritionThisMonth], ["Active at period end", lookup.activeAtMonthEnd], ["Legacy attrition status", lookup.attritionStatus]]
+                .filter(([, value]) => value !== null && value !== undefined)
+                .map(([label, value]) => `${label}: ${value}.`),
+              ...(lookup.missingAttributes?.length ? [`These attributes are not present in the available employee record: ${lookup.missingAttributes.join(", ")}.`] : []),
+            ],
+            evidence: [{ source: "active dataset employee lookup", datasetId: context.dataset.id, employeeId: lookup.employeeId, asOfPeriod: lookup.asOfPeriod }],
+            caveats: ["Only requested business attributes from the active dataset are included; no unrelated personal fields are exposed."],
+          }
+          : {
+            agent: "HR Agent", available: lookup.status !== "not_found", canAnswer: false, intent: "employee_lookup", data: lookup,
+            unsupportedReason: lookup.message || (lookup.status === "not_found" ? `Employee ${queryPlan.entities.employeeId} was not found in the active dataset.` : "Employee lookup could not be completed."),
+            findings: [lookup.status === "not_found" ? `Employee ${queryPlan.entities.employeeId} was not found in the active dataset.` : lookup.message || "Employee lookup could not be completed."],
+            missingData: lookup.status === "not_found" ? "No matching employee record exists in the active dataset." : lookup.message,
+          };
+        findings.push(route.task ? { ...finding, task: route.task } : finding);
+      } else {
+        const result = executors[route.name](analysisContext, route.question, requestTrace);
+        findings.push(route.task ? { ...result, task: route.task } : result);
+      }
+    } catch (error) {
+      findings.push({
+        agent: route.name, available: false, canAnswer: false, status: "failed",
+        unsupportedReason: `${route.name} could not complete the requested operation: ${error?.message || "analytics operation failed"}`,
+        findings: [`${route.name} could not complete the requested operation. The data retrieval or calculation failed.`],
+        missingData: "Analytics execution failed; no result was inferred.", ...(route.task ? { task: route.task } : {}),
+      });
+    }
+  }
   requestTrace.specialistResults = findings;
 
-  if (selectedAgents.length > 1 || detectedIntent === "cross_domain" || detectedIntent === "business_prioritization" || detectedIntent === "executive") {
+  if (selectedAgents.length > 1 || ["cross_domain", "business_prioritization", "department_prioritization", "risk_analysis", "executive"].includes(detectedIntent) || ["risk identification", "department prioritization"].includes(queryPlan.task)) {
     const analyst = runDataAnalystAgent(analysisContext, findings, effectiveMessage, requestTrace);
     findings.push(analyst);
   }
-  requestTrace.actualAgents = findings.map((finding) => ({
-    agent: finding.agent,
-    selected: selectedAgents.includes(finding.agent) || finding.agent === "Data Analyst Agent",
-    status: finding.available === false ? "unavailable" : finding.canAnswer === false ? "unsupported" : "completed",
-    resultIncludedInSynthesis: true,
-    validationStatus: finding.available === false ? "failed" : finding.canAnswer === false ? "unsupported" : "verified",
-  }));
+  requestTrace.actualAgents = [];
 
   console.log(`[AI] Specialist Results: ${JSON.stringify(findings.map((f) => ({ agent: f.agent, canAnswer: f.canAnswer, findingsCount: f.findings?.length })))}`);
 
-  const executive = runExecutiveAgent({ message: effectiveMessage, findings, dataset: context.dataset, context: analysisContext, aiStatus: ollama.status, requestTrace, queryPlan });
+  const executive = runExecutiveAgent({ message: effectiveMessage, findings, dataset: context.dataset, context: { ...analysisContext, dataset: context.dataset }, aiStatus: ollama.status, requestTrace, queryPlan });
   console.log(`[AI] Executive Response Synthesized: "${executive.answer.substring(0, 120)}..."`);
 
   const validation = validateResponse({ answer: executive.answer, message: effectiveMessage, findings, queryPlan });
   if (!validation.valid) {
-    console.warn(`[AI] Response validation failed (${validation.reason}). Returning verified evidence fallback.`);
+    console.warn(`[AI] Response validation failed (${validation.reason}). Preserving the deterministic task-specific answer and recording a warning.`);
   }
 
-  // Keep the final answer deterministic: optional language-model prose must not add
-  // unverified numbers or causal explanations to the measured result.
-  const finalAnswer = validation.valid ? executive.answer : buildGroundedFallback(effectiveMessage, findings);
+  // Deterministic analytics remain the source of truth. Validate model synthesis
+  // before exposing it so it cannot add unverified numbers or causal claims.
+  // The executive formatter itself is deterministic and task-aware; replacing
+  // it with a flat dump of every specialist finding loses the user's intent.
+  const deterministicAnswer = typeof executive.answer === "string" && executive.answer.trim()
+    ? executive.answer
+    : buildGroundedFallback(effectiveMessage, findings);
+  let finalAnswer = deterministicAnswer;
+  let responseGeneration = { status: "deterministic", reason: null };
+  const structuredRiskRequest = ["business prioritization", "risk identification"].includes(queryPlan.task);
+  const structuredDepartmentRequest = queryPlan.task === "department prioritization";
+  if (structuredRiskRequest || structuredDepartmentRequest) {
+    responseGeneration = { status: "deterministic_structured", reason: structuredRiskRequest
+      ? "Risk findings and table are rendered from validated deterministic evidence to preserve domain and area provenance."
+      : "Department comparison is rendered from verified, domain-scoped metrics without combining unrelated scales." };
+  } else if (ollama.status === "online") {
+    const generator = dependencies.createFinalAnswer || createFinalAnswer;
+    const synthesisFindings = queryPlan.task === "executive summary"
+      ? findings.filter((finding) => finding.agent === "Data Analyst Agent").map((finding) => ({
+        agent: finding.agent,
+        available: finding.available,
+        canAnswer: finding.canAnswer,
+        data: { summaries: finding.data?.summaries || {} },
+        findings: Object.entries(finding.data?.summaries || {}).map(([domain, summary]) => summary?.available ? `${domain}: verified summary metrics are available.` : `${domain}: ${summary?.message || "unavailable"}`),
+        caveats: finding.caveats,
+        missingData: finding.missingData,
+      }))
+      : findings;
+    let generated;
+    try {
+      generated = await generator({
+        message: String(message || ""),
+        history,
+        dataset: context.dataset,
+        schema: queryPlan.relevantDatasetColumns,
+        findings: synthesisFindings,
+        verifiedAnswer: deterministicAnswer,
+      });
+    } catch (error) {
+      generated = { answer: null, status: "failed", reason: error?.message || "Configured model response generation failed." };
+    }
+    const modelValidation = generated?.answer
+      ? validateResponse({ answer: generated.answer, message: effectiveMessage, findings, queryPlan, referenceAnswer: deterministicAnswer })
+      : { valid: false, reason: generated?.reason || "The configured model did not return a final answer." };
+    if (generated?.answer && modelValidation.valid) {
+      finalAnswer = generated.answer;
+      responseGeneration = { status: generated.status || "completed", model: generated.model || ollama.model };
+    } else {
+      responseGeneration = { status: generated?.answer ? "rejected" : (generated?.status || "fallback"), reason: modelValidation.reason || generated?.reason || "Generated response failed validation." };
+    }
+  } else {
+    responseGeneration = { status: ollama.status === "offline" ? "deterministic_offline" : "deterministic", reason: ollama.status === "offline" ? "Configured Ollama service is unavailable." : null };
+  }
+  const specialistNames = ["HR Agent", "Sales Agent", "Finance Agent", "Marketing Agent", "Operations Agent"];
+  const agentFindings = new Map(findings.map((finding) => [finding.agent, finding]));
+  const executedNames = new Set(findings.map((finding) => finding.agent));
+  const priorityEvidence = findings.find((finding) => finding.agent === "Data Analyst Agent")?.data?.priorities;
+  const missingRiskDomains = priorityEvidence?.missingDomains || [];
+  const agentStatus = (finding) => {
+    if (finding?.status === "failed") return "failed";
+    if (finding?.available === false || finding?.canAnswer === false || (Array.isArray(finding?.missingData) && finding.missingData.length)) return "completed_with_warnings";
+    return "completed";
+  };
+  requestTrace.actualAgents = [
+    { agent: "Orchestrator Agent", selected: true, status: "completed", resultIncludedInSynthesis: true, validationStatus: "verified" },
+    ...specialistNames.map((agent) => {
+      const finding = agentFindings.get(agent);
+      if (!executedNames.has(agent)) {
+        const domain = agent.replace(/ Agent$/, "");
+        const departmentMissing = findings.find((item) => item.agent === "Data Analyst Agent")?.data?.departmentPriorities?.missingDomains || [];
+        const missingDomain = structuredRiskRequest ? missingRiskDomains : structuredDepartmentRequest ? departmentMissing : [];
+        const missing = missingDomain.find((item) => item.domain.toLowerCase() === domain.toLowerCase());
+        return { agent, selected: false, status: "skipped", skipReason: missing ? `${missing.domain} data unavailable: ${missing.reason}` : "The request did not require this specialist.", resultIncludedInSynthesis: false, validationStatus: missing ? "unavailable" : "not_run" };
+      }
+      return { agent, selected: true, status: agentStatus(finding), warningReason: agentStatus(finding) === "completed_with_warnings" ? finding?.unsupportedReason || (Array.isArray(finding?.missingData) ? finding.missingData.join("; ") : finding?.missingData) || "The agent completed without fully supported findings." : null, resultIncludedInSynthesis: true, validationStatus: finding?.status === "failed" ? "failed" : finding?.canAnswer === false ? "unsupported" : "verified" };
+    }),
+    executedNames.has("Data Analyst Agent")
+      ? { agent: "Data Analyst Agent", selected: true, status: agentStatus(agentFindings.get("Data Analyst Agent")), resultIncludedInSynthesis: true, validationStatus: agentStatus(agentFindings.get("Data Analyst Agent")) === "completed" ? "verified" : "partial" }
+      : { agent: "Data Analyst Agent", selected: false, status: "skipped", skipReason: "No cross-domain synthesis was needed.", resultIncludedInSynthesis: false, validationStatus: "not_run" },
+    (() => {
+      const modelFailure = ["failed", "timeout", "malformed", "rejected", "fallback"].includes(responseGeneration.status);
+      const coverageWarning = structuredRiskRequest && missingRiskDomains.length > 0
+        || structuredDepartmentRequest && (priorityEvidence?.missingDomains?.length || 0) > 0;
+      const validationWarning = !validation.valid;
+      const departmentMissing = findings.find((finding) => finding.agent === "Data Analyst Agent")?.data?.departmentPriorities?.missingDomains || [];
+      const warningReason = modelFailure ? responseGeneration.reason : validationWarning ? validation.reason : coverageWarning
+        ? structuredRiskRequest
+          ? `Risk coverage is partial. Missing domain evidence: ${missingRiskDomains.map((item) => item.domain).join(", ")}.`
+          : `Department comparison is partial. Missing domain evidence: ${departmentMissing.map((item) => item.domain).join(", ")}.`
+        : null;
+      return { agent: "Executive Insight Agent", selected: true, status: modelFailure || validationWarning || coverageWarning ? "completed_with_warnings" : "completed", warningReason, resultIncludedInSynthesis: Boolean(finalAnswer), validationStatus: validation.valid && finalAnswer ? "verified" : "partial" };
+    })(),
+  ];
   requestTrace.finalResponse = finalAnswer;
 
   console.log(`[AI] Final Response Delivered for Request ID: ${requestId}`);
@@ -583,9 +808,11 @@ export async function runAiOrchestration({ userId, message, history = [] }) {
       provider: ollama.provider,
       model: ollama.model,
       dataset: context.dataset,
-      localInterpretation: false,
+      localInterpretation: responseGeneration.status === "completed",
+      responseGeneration,
       queryPlan,
       responseValidation: validation,
+      riskEvidenceValidation: priorityEvidence?.validation || null,
     },
   };
 }

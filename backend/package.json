@@ -6,7 +6,8 @@
   "main": "src/server.js",
   "scripts": {
     "dev": "node --watch src/server.js",
-    "start": "node src/server.js"
+    "start": "node src/server.js",
+    "test": "node --test test/aiOrchestration.test.js test/datasetImport.test.js && node test/aiPipeline.test.js"
   },
   "dependencies": {
     "cors": "^2.8.5",

@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import {
   Bar,
   BarChart,
@@ -37,6 +38,19 @@ function MarketingAnalyticsPage() {
       ? 0
       : marketingTrend.reduce((sum, item) => sum + item.ctr, 0) /
         marketingTrend.length;
+
+  const chartRevenueByCampaign = useMemo(() => {
+    const sorted = [...revenueByCampaign].sort((left, right) => right.revenue - left.revenue);
+    if (sorted.length <= 6) return sorted;
+
+    const visible = sorted.slice(0, 5);
+    const remaining = sorted.slice(5);
+    visible.push({
+      campaign: `Other campaigns (${remaining.length})`,
+      revenue: remaining.reduce((total, campaign) => total + campaign.revenue, 0),
+    });
+    return visible;
+  }, [revenueByCampaign]);
 
   const renderTooltip = ({ active, payload }) => {
     if (!active || !payload?.length) return null;
@@ -200,23 +214,24 @@ function MarketingAnalyticsPage() {
 
         <ChartPanel
           title="Revenue Contribution by Campaign"
-          subtitle="Campaign revenue distribution"
+          subtitle={revenueByCampaign.length > 6 ? "Top five campaigns and combined remainder" : "Campaign revenue distribution"}
           requiresDataset
         >
-          <div className="h-[320px]">
-            <ResponsiveContainer width="100%" height="100%">
+          <div>
+            <div className="h-[240px]">
+              <ResponsiveContainer width="100%" height="100%">
               <PieChart>
 
                 <Pie
-                  data={revenueByCampaign}
+                  data={chartRevenueByCampaign}
                   dataKey="revenue"
                   nameKey="campaign"
                   cx="50%"
                   cy="50%"
-                  outerRadius={96}
-                  innerRadius={52}
+                  outerRadius={88}
+                  innerRadius={48}
                 >
-                  {revenueByCampaign.map((item, index) => (
+                  {chartRevenueByCampaign.map((item, index) => (
                     <Cell
                       key={item.campaign}
                       fill={
@@ -229,11 +244,23 @@ function MarketingAnalyticsPage() {
                 </Pie>
 
                 <Tooltip content={renderTooltip} />
-
-                <Legend verticalAlign="bottom" height={24} />
-
               </PieChart>
-            </ResponsiveContainer>
+              </ResponsiveContainer>
+            </div>
+            <div className="mt-2 grid grid-cols-1 gap-x-4 gap-y-1 sm:grid-cols-2">
+              {chartRevenueByCampaign.map((item, index) => (
+                <div key={item.campaign} className="flex min-w-0 items-center justify-between gap-2 text-xs text-slate-600" title={item.campaign}>
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      className="h-2.5 w-2.5 shrink-0 rounded-sm"
+                      style={{ backgroundColor: DEPARTMENT_CHART_COLORS[index % DEPARTMENT_CHART_COLORS.length] }}
+                    />
+                    <span className="truncate">{item.campaign}</span>
+                  </span>
+                  <span className="shrink-0 font-medium">{formatters.compactCurrency(item.revenue)}</span>
+                </div>
+              ))}
+            </div>
           </div>
         </ChartPanel>
 

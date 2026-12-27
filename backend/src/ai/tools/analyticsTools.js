@@ -1,11 +1,13 @@
 import { BusinessDataset } from "../../models/BusinessDataset.js";
 import { DatasetMeta } from "../../models/DatasetMeta.js";
 import { Employee } from "../../models/Employee.js";
+import { NormalizedDatasetRecord } from "../../models/NormalizedDatasetRecord.js";
 
 const numericValues = (values) => values
   .filter((value) => value !== null && value !== undefined && String(value).trim() !== "")
   .map(Number)
   .filter(Number.isFinite);
+const isFiniteMetric = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value));
 const round = (value, digits = 1) => {
   if (value === null || value === undefined || !Number.isFinite(Number(value))) return null;
   return Number(Number(value).toFixed(digits));
@@ -13,6 +15,10 @@ const round = (value, digits = 1) => {
 const average = (values) => {
   const validValues = numericValues(values);
   return validValues.length ? validValues.reduce((total, value) => total + value, 0) / validValues.length : 0;
+};
+const averageOrNull = (values) => {
+  const validValues = numericValues(values);
+  return validValues.length ? validValues.reduce((total, value) => total + value, 0) / validValues.length : null;
 };
 const sum = (values) => numericValues(values).reduce((total, value) => total + value, 0);
 const hasOwnValue = (record, field) => Object.prototype.hasOwnProperty.call(record || {}, field)
@@ -25,6 +31,7 @@ const optionalSum = (records, field) => {
 };
 const percent = (part, total) => (Number.isFinite(Number(total)) && Number(total) !== 0 ? (part / total) * 100 : null);
 const formatCurrency = (value) => new Intl.NumberFormat("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 2 }).format(Number(value || 0));
+const currencySymbol = (context) => context?.dataset?.currencyCode === "INR" ? "₹" : "$";
 const formatPercent = (value) => value === null || value === undefined ? "unavailable" : `${value}%`;
 const toLabel = (value) => String(value || "Unspecified").trim() || "Unspecified";
 
@@ -187,13 +194,30 @@ export async function getActiveDatasetContext(userId) {
   }
 
   if (!meta?.datasetId) {
-    return { hasDataset: false, dataset: null, employees: [], salesRecords: [], marketingRecords: [], financeRecords: [], operationsRecords: [] };
+    return { hasDataset: false, dataset: null, employees: [], hrMonthlyRecords: [], salesRecords: [], marketingRecords: [], financeRecords: [], operationsRecords: [] };
   }
 
-  const [employees, businessDataset] = await Promise.all([
+  const [allEmployees, businessDataset, normalizedHrRecords] = await Promise.all([
     Employee.find({ ownerUserId: userId, datasetId: meta.datasetId }).lean(),
     BusinessDataset.findOne({ ownerUserId: userId, datasetId: meta.datasetId }).lean(),
+    meta.schemaType === "normalized-enterprise-v1"
+      ? NormalizedDatasetRecord.find({ ownerUserId: userId, datasetId: meta.datasetId, tableName: "HR_Monthly" }).sort({ period: 1 }).lean()
+      : Promise.resolve([]),
   ]);
+
+  const hrMonthlyRecords = normalizedHrRecords.map((item) => item.record);
+  const latestPeriod = normalizedHrRecords.reduce((latest, item) => !latest || item.period > latest ? item.period : latest, null);
+  const employees = latestPeriod
+    ? allEmployees.filter((employee) => new Date(employee.snapshotDate).getTime() === latestPeriod.getTime())
+    : allEmployees;
+
+  const uniqueEmployees = new Map();
+  employees.forEach((employee) => {
+    const key = String(employee.employeeId || "").trim();
+    if (!key) return;
+    const current = uniqueEmployees.get(key);
+    if (!current || new Date(employee.snapshotDate || 0) > new Date(current.snapshotDate || 0)) uniqueEmployees.set(key, employee);
+  });
 
   return {
     hasDataset: true,
@@ -201,10 +225,13 @@ export async function getActiveDatasetContext(userId) {
       id: meta.datasetId,
       fileName: meta.fileName,
       source: meta.source,
+      schemaType: meta.schemaType || "legacy-v1",
+      currencyCode: meta.schemaType === "normalized-enterprise-v1" ? "INR" : null,
       recordCount: Number(meta.recordCount || 0),
       sheetCounts: meta.sheetCounts || {},
     },
-    employees,
+    employees: [...uniqueEmployees.values()],
+    hrMonthlyRecords,
     salesRecords: businessDataset?.salesRecords || [],
     marketingRecords: businessDataset?.marketingRecords || [],
     financeRecords: businessDataset?.financeRecords || [],
@@ -212,40 +239,186 @@ export async function getActiveDatasetContext(userId) {
   };
 }
 
+export async function lookupEmployeeRecord(userId, context, employeeId) {
+  const id = String(employeeId || "").trim();
+  if (!id) return { status: "invalid_id", employeeId: id, message: "No employee ID was supplied." };
+  const datasetId = context?.dataset?.id;
+  if (!context?.hasDataset || !datasetId) return { status: "dataset_unavailable", employeeId: id, message: "There is no active dataset to search." };
+
+  if (context.dataset.schemaType === "normalized-enterprise-v1") {
+    const [master, hrRows] = await Promise.all([
+      NormalizedDatasetRecord.findOne({ ownerUserId: userId, datasetId, tableName: "Employees", recordKey: id }).select("record").lean(),
+      NormalizedDatasetRecord.find({ ownerUserId: userId, datasetId, tableName: "HR_Monthly", "record.EmployeeID": id })
+        .sort({ period: -1 }).limit(120).select("period record").lean(),
+    ]);
+    const masterRecord = master?.record || null;
+    if (!masterRecord && !hrRows.length) return { status: "not_found", employeeId: id, datasetId };
+    const latest = hrRows[0]?.record || null;
+    const optionalFields = {
+      department: latest?.Department ?? masterRecord?.Department ?? null,
+      region: latest?.Region ?? masterRecord?.Region ?? null,
+      jobRole: latest?.JobRole ?? masterRecord?.JobRole ?? null,
+      performanceRating: latest?.PerformanceRating ?? null,
+      jobSatisfaction: latest?.JobSatisfaction ?? null,
+      monthlyIncome: latest?.MonthlyIncomeINR ?? (Number.isFinite(Number(latest?.AnnualSalaryINR ?? masterRecord?.AnnualSalaryINR)) ? Number(((latest?.AnnualSalaryINR ?? masterRecord?.AnnualSalaryINR) / 12).toFixed(2)) : null),
+      monthlyIncomeCurrency: latest?.MonthlyIncomeINR !== null && latest?.MonthlyIncomeINR !== undefined || latest?.AnnualSalaryINR !== null && latest?.AnnualSalaryINR !== undefined || masterRecord?.AnnualSalaryINR !== null && masterRecord?.AnnualSalaryINR !== undefined ? "INR" : null,
+      attritionThisMonth: latest?.AttritionThisMonth ?? null,
+      activeAtMonthEnd: latest?.ActiveAtMonthEnd ?? null,
+    };
+    return {
+      status: "found",
+      employeeId: id,
+      datasetId,
+      asOfPeriod: latest?.Period ?? hrRows[0]?.period ?? null,
+      ...optionalFields,
+      missingAttributes: Object.entries(optionalFields).filter(([, value]) => value === null || value === undefined).map(([field]) => field),
+      hrHistory: hrRows.slice(0, 12).map(({ period, record }) => ({
+        period: record?.Period || period,
+        performanceRating: record?.PerformanceRating ?? null,
+        jobSatisfaction: record?.JobSatisfaction ?? null,
+        attritionThisMonth: record?.AttritionThisMonth ?? null,
+        activeAtMonthEnd: record?.ActiveAtMonthEnd ?? null,
+      })),
+    };
+  }
+
+  const records = await Employee.find({ ownerUserId: userId, datasetId, employeeId: id })
+    .sort({ snapshotDate: -1 }).limit(120).lean();
+  if (!records.length) return { status: "not_found", employeeId: id, datasetId };
+  const latest = records[0];
+  const optionalFields = {
+    department: latest.department ?? null,
+    region: latest.region ?? null,
+    jobRole: latest.jobRole ?? null,
+    performanceRating: latest.performanceRating ?? null,
+    jobSatisfaction: latest.jobSatisfaction ?? null,
+    monthlyIncome: latest.monthlyIncome ?? null,
+    attritionStatus: latest.attrition ?? null,
+  };
+  return {
+    status: "found",
+    employeeId: id,
+    datasetId,
+    asOfPeriod: latest.snapshotDate ?? null,
+    ...optionalFields,
+    missingAttributes: Object.entries(optionalFields).filter(([, value]) => value === null || value === undefined).map(([field]) => field),
+    hrHistory: records.slice(0, 12).map((record) => ({
+      period: record.snapshotDate,
+      performanceRating: record.performanceRating ?? null,
+      jobSatisfaction: record.jobSatisfaction ?? null,
+      attritionStatus: record.attrition ?? null,
+    })),
+  };
+}
+
 export function getEmployeeStatistics(context) {
-  const { employees } = context;
+  const inputEmployees = Array.isArray(context.employees) ? context.employees : [];
+  const employeeMap = new Map();
+  inputEmployees.forEach((employee, index) => {
+    const id = String(employee.employeeId || "").trim();
+    if (!id) return;
+    const current = employeeMap.get(id);
+    if (!current || new Date(employee.snapshotDate || 0) > new Date(current.snapshotDate || 0)) employeeMap.set(id, employee);
+  });
+  const sourceEmployees = employeeMap.size ? [...employeeMap.values()] : inputEmployees;
+  const historicalHrRows = Array.isArray(context.hrMonthlyRecords) ? context.hrMonthlyRecords : [];
+  const normalizedHr = historicalHrRows.length > 0;
+  let employees = sourceEmployees;
+  let monthlyAttritionEvents = null;
+  let monthlyAttritionEventRatePct = null;
+  let currentInactiveCount = null;
+  let currentInactiveRatePct = null;
+  let activeEmployeeCount = null;
+  let observedEmployeeCount = sourceEmployees.length;
+  let observedPeriod = null;
+
+  if (normalizedHr) {
+    const latestPeriod = historicalHrRows.map((row) => new Date(row.Period)).filter((date) => Number.isFinite(date.getTime())).sort((a, b) => b - a)[0];
+    const periodRows = latestPeriod
+      ? historicalHrRows.filter((row) => new Date(row.Period).getTime() === latestPeriod.getTime())
+      : [];
+    const distinctPeriodRows = new Map();
+    periodRows.forEach((row) => {
+      const id = String(row.EmployeeID || "").trim();
+      if (id && !distinctPeriodRows.has(id)) distinctPeriodRows.set(id, row);
+    });
+    const latestRows = [...distinctPeriodRows.values()];
+    observedPeriod = latestPeriod?.toISOString().slice(0, 10) || null;
+    observedEmployeeCount = latestRows.length;
+    monthlyAttritionEvents = latestRows.filter((row) => row.AttritionThisMonth === true || String(row.AttritionThisMonth).toLowerCase() === "yes").length;
+    monthlyAttritionEventRatePct = round(percent(monthlyAttritionEvents, observedEmployeeCount), 2);
+    const activeRows = latestRows.filter((row) => row.ActiveAtMonthEnd === true || String(row.ActiveAtMonthEnd).toLowerCase() === "yes");
+    activeEmployeeCount = activeRows.length;
+    currentInactiveCount = latestRows.filter((row) => row.ActiveAtMonthEnd === false || String(row.ActiveAtMonthEnd).toLowerCase() === "no").length;
+    currentInactiveRatePct = round(percent(currentInactiveCount, observedEmployeeCount), 2);
+    employees = latestRows.map((row) => ({
+      employeeId: row.EmployeeID,
+      department: row.Department,
+      jobRole: row.JobRole,
+      region: row.Region,
+      performanceRating: row.PerformanceRating,
+      jobSatisfaction: row.JobSatisfaction,
+      workLifeBalance: row.WorkLifeBalance,
+      monthlyIncome: row.MonthlyIncomeINR ?? (Number.isFinite(Number(row.AnnualSalaryINR)) ? Number(row.AnnualSalaryINR) / 12 : null),
+      attrition: row.AttritionThisMonth === true || String(row.AttritionThisMonth).toLowerCase() === "yes",
+      activeAtMonthEnd: row.ActiveAtMonthEnd === true || String(row.ActiveAtMonthEnd).toLowerCase() === "yes",
+      snapshotDate: row.Period,
+    }));
+  }
   if (!employees.length) return { available: false, message: "No HR employee records are available in the active dataset." };
 
   const departments = Object.entries(groupBy(employees, (employee) => employee.department))
     .map(([department, rows]) => ({
       department,
-      employees: rows.length,
+      employees: normalizedHr ? rows.filter((row) => row.activeAtMonthEnd).length : rows.length,
+      observedEmployees: rows.length,
       attritionCount: rows.filter((row) => row.attrition === true).length,
-      performanceRating: round(average(rows.map((row) => row.performanceRating)), 2),
+      performanceRating: round(averageOrNull(rows.filter((row) => !normalizedHr || row.activeAtMonthEnd).map((row) => row.performanceRating)), 2),
       revenueGenerated: round(sum(rows.map((row) => row.revenueGenerated)), 2),
-      satisfaction: round(average(rows.map((row) => row.jobSatisfaction)), 2),
-      attritionRate: round(percent(rows.filter((row) => row.attrition === true).length, rows.length), 1),
+      satisfaction: round(averageOrNull(rows.filter((row) => !normalizedHr || row.activeAtMonthEnd).map((row) => row.jobSatisfaction)), 2),
+      attritionRate: round(percent(rows.filter((row) => row.attrition === true).length, rows.length), 2),
+      currentInactiveCount: normalizedHr ? rows.filter((row) => !row.activeAtMonthEnd).length : rows.filter((row) => row.attrition === true).length,
+      currentInactiveRatePct: round(percent(normalizedHr ? rows.filter((row) => !row.activeAtMonthEnd).length : rows.filter((row) => row.attrition === true).length, rows.length), 2),
       goalAchievementPct: round(average(rows.map((row) => row.goalAchievementPct)), 1),
       qualityScore: round(average(rows.map((row) => row.qualityScore)), 1),
     }))
-    .sort((left, right) => left.performanceRating - right.performanceRating);
+    .sort((left, right) => {
+      if (left.performanceRating == null) return right.performanceRating == null ? 0 : 1;
+      if (right.performanceRating == null) return -1;
+      return left.performanceRating - right.performanceRating;
+    });
 
   const attritionRows = employees.filter((employee) => employee.attrition);
+  const metricEmployees = normalizedHr ? employees.filter((employee) => employee.activeAtMonthEnd) : employees;
   const performanceTrend = calculateTrend(
-    monthlyTotals(employees, "snapshotDate", "performanceRating").map((point) => ({ ...point, value: point.value }))
+    historicalHrRows.length
+      ? monthlyTotals(historicalHrRows, "Period", "PerformanceRating")
+      : monthlyTotals(employees, "snapshotDate", "performanceRating")
   );
 
   return {
     available: true,
-    recordCount: employees.length,
-    averagePerformanceRating: round(average(employees.map((employee) => employee.performanceRating)), 2),
-    averageSatisfaction: round(average(employees.map((employee) => employee.jobSatisfaction)), 2),
-    attritionRate: round(percent(attritionRows.length, employees.length), 1),
-    averageWorkLifeBalance: round(average(employees.map((employee) => employee.workLifeBalance)), 2),
+    recordCount: normalizedHr ? observedEmployeeCount : employees.length,
+    distinctEmployeeCount: normalizedHr ? observedEmployeeCount : new Set(employees.map((employee) => employee.employeeId).filter(Boolean)).size,
+    observedEmployeeCount,
+    activeEmployeeCount: normalizedHr ? activeEmployeeCount : employees.filter((employee) => employee.attrition !== true).length,
+    averagePerformanceRating: round(averageOrNull(metricEmployees.map((employee) => employee.performanceRating)), 2),
+    averageSatisfaction: round(averageOrNull(metricEmployees.map((employee) => employee.jobSatisfaction)), 2),
+    averagePopulationDefinition: normalizedHr ? "employees marked active at the latest observed HR period end" : "latest available legacy employee records",
+    attritionRate: normalizedHr ? monthlyAttritionEventRatePct : round(percent(attritionRows.length, employees.length), 2),
+    monthlyAttritionEvents,
+    monthlyAttritionEventRatePct,
+    currentInactiveCount: normalizedHr ? currentInactiveCount : attritionRows.length,
+    currentInactiveRatePct: normalizedHr ? currentInactiveRatePct : round(percent(attritionRows.length, employees.length), 2),
+    attritionDefinition: normalizedHr ? "monthly attrition events / distinct employees observed in the latest HR period; current inactive status is reported separately" : "distinct employees whose latest available legacy Attrition status is true / distinct employees",
+    observedPeriod,
+    averageWorkLifeBalance: round(average(metricEmployees.map((employee) => employee.workLifeBalance)), 2),
     departments,
-    lowestPerformanceDepartment: departments[0] || null,
-    highestPerformanceDepartment: departments.at(-1) || null,
-    highestAttritionDepartment: [...departments].sort((left, right) => right.attritionRate - left.attritionRate)[0] || null,
+    lowestPerformanceDepartment: departments.find((department) => department.performanceRating != null) || null,
+    highestPerformanceDepartment: [...departments].reverse().find((department) => department.performanceRating != null) || null,
+    highestAttritionDepartment: [...departments]
+      .filter((department) => department.attritionRate != null)
+      .sort((left, right) => right.attritionRate - left.attritionRate)[0] || null,
     performanceTrend,
   };
 }
@@ -259,7 +432,7 @@ export function getSalesSummary(context) {
     revenue: round(sum(rows.map((row) => row.revenue)), 2),
     target: round(sum(rows.map((row) => row.target)), 2),
     attainmentPct: round(percent(sum(rows.map((row) => row.revenue)), sum(rows.map((row) => row.target))), 1),
-    orders: round(sum(rows.map((row) => row.orders))),
+    orders: optionalSum(rows, "orders"),
   }));
   const trend = calculateTrend(monthlyTotals(salesRecords, "salesDate", "revenue"));
 
@@ -269,7 +442,7 @@ export function getSalesSummary(context) {
     totalRevenue: round(sum(salesRecords.map((record) => record.revenue)), 2),
     totalTarget: round(sum(salesRecords.map((record) => record.target)), 2),
     targetAttainmentPct: round(percent(sum(salesRecords.map((record) => record.revenue)), sum(salesRecords.map((record) => record.target))), 1),
-    totalOrders: round(sum(salesRecords.map((record) => record.orders))),
+    totalOrders: optionalSum(salesRecords, "orders"),
     trend,
     byDepartment: byDepartment.sort((left, right) => right.revenue - left.revenue),
     topDepartment: [...byDepartment].sort((left, right) => right.revenue - left.revenue)[0] || null,
@@ -283,12 +456,13 @@ export function getFinanceSummary(context) {
   if (!financeRecords.length) return { available: false, message: "No finance records are available in the active dataset." };
   const totalRevenue = sum(financeRecords.map((record) => record.revenue));
   const totalExpenses = sum(financeRecords.map((record) => record.expenses));
-  const totalProfit = sum(financeRecords.map((record) => record.netProfit));
+  const totalProfit = totalRevenue - totalExpenses;
   const byDepartment = Object.entries(groupBy(financeRecords, (record) => record.department)).map(([department, rows]) => ({
     department,
     revenue: round(sum(rows.map((row) => row.revenue)), 2),
     expenses: round(sum(rows.map((row) => row.expenses)), 2),
-    netProfit: round(sum(rows.map((row) => row.netProfit)), 2),
+    netProfit: round(sum(rows.map((row) => row.revenue)) - sum(rows.map((row) => row.expenses)), 2),
+    profitMarginPct: round(percent(sum(rows.map((row) => row.revenue)) - sum(rows.map((row) => row.expenses)), sum(rows.map((row) => row.revenue))), 1),
   }));
 
   return {
@@ -298,7 +472,7 @@ export function getFinanceSummary(context) {
     totalExpenses: round(totalExpenses, 2),
     netProfit: round(totalProfit, 2),
     profitMarginPct: round(percent(totalProfit, totalRevenue), 1),
-    trend: calculateTrend(monthlyTotals(financeRecords, "financeDate", "netProfit")),
+    trend: calculateTrend(monthlyTotals(financeRecords.map((record) => ({ ...record, calculatedNetProfit: Number(record.revenue) - Number(record.expenses) })), "financeDate", "calculatedNetProfit")),
     byDepartment: byDepartment.sort((left, right) => left.netProfit - right.netProfit),
     lowestProfitDepartment: [...byDepartment].sort((left, right) => left.netProfit - right.netProfit)[0] || null,
   };
@@ -311,16 +485,34 @@ export function getMarketingSummary(context) {
   const byChannel = Object.entries(groupBy(marketingRecords, (record) => record.channel)).map(([channel, rows]) => {
     const spend = sum(rows.map((row) => row.spend));
     const revenue = sum(rows.map((row) => row.revenue));
-    return { channel, spend: round(spend, 2), revenue: round(revenue, 2), roiPct: round(percent(revenue - spend, spend), 1), conversions: round(sum(rows.map((row) => row.conversions))), leads: optionalSum(rows, "leads") };
+    const conversions = sum(rows.map((row) => row.conversions));
+    const leads = optionalSum(rows, "leads");
+    return {
+      channel,
+      spend: round(spend, 2),
+      revenue: round(revenue, 2),
+      roiPct: spend === 0 ? null : round(percent(revenue - spend, spend), 1),
+      conversions: round(conversions),
+      leads,
+      costPerLead: leads ? round(spend / leads, 2) : null,
+      conversionRatePct: leads ? round(percent(conversions, leads), 2) : null,
+    };
   });
+  const totalSpend = sum(marketingRecords.map((record) => record.spend));
+  const totalLeads = optionalSum(marketingRecords, "leads");
+  const totalConversions = sum(marketingRecords.map((record) => record.conversions));
+  const totalRevenue = sum(marketingRecords.map((record) => record.revenue));
 
   return {
     available: true,
     recordCount: marketingRecords.length,
-    spend: round(sum(marketingRecords.map((record) => record.spend)), 2),
-    revenue: round(sum(marketingRecords.map((record) => record.revenue)), 2),
-    conversions: round(sum(marketingRecords.map((record) => record.conversions))),
-    leads: optionalSum(marketingRecords, "leads"),
+    spend: round(totalSpend, 2),
+    revenue: round(totalRevenue, 2),
+    roiPct: totalSpend === 0 ? null : round(percent(totalRevenue - totalSpend, totalSpend), 1),
+    conversions: round(totalConversions),
+    leads: totalLeads,
+    costPerLead: totalLeads ? round(totalSpend / totalLeads, 2) : null,
+    conversionRatePct: totalLeads ? round(percent(totalConversions, totalLeads), 2) : null,
     byChannel: byChannel.sort((left, right) => right.roiPct - left.roiPct),
     topChannel: [...byChannel].filter((item) => item.roiPct !== null).sort((left, right) => right.roiPct - left.roiPct)[0] || null,
     bottomChannel: [...byChannel].filter((item) => item.roiPct !== null).sort((left, right) => left.roiPct - right.roiPct)[0] || null,
@@ -333,150 +525,299 @@ export function getOperationsSummary(context) {
 
   const byDepartment = Object.entries(groupBy(operationsRecords, (record) => record.department)).map(([department, rows]) => ({
     department,
-    utilizationPct: round(average(rows.map((row) => row.utilizationPct)), 1),
-    defectRatePct: round(average(rows.map((row) => row.defectRatePct)), 1),
-    onTimeDeliveryPct: round(average(rows.map((row) => row.onTimeDeliveryPct)), 1),
-    downtimeMinutes: round(sum(rows.map((row) => row.downtimeMinutes))),
+    utilizationPct: round(averageOrNull(rows.map((row) => row.utilizationPct)), 1),
+    defectRatePct: round(averageOrNull(rows.map((row) => row.defectRatePct)), 1),
+    onTimeDeliveryPct: round(averageOrNull(rows.map((row) => row.onTimeDeliveryPct)), 1),
+    averageCycleTimeMinutes: round(averageOrNull(rows.map((row) => row.cycleTimeMinutes)), 1),
+    downtimeMinutes: optionalSum(rows, "downtimeMinutes"),
   }));
 
   return {
     available: true,
     recordCount: operationsRecords.length,
-    utilizationPct: round(average(operationsRecords.map((record) => record.utilizationPct)), 1),
-    defectRatePct: round(average(operationsRecords.map((record) => record.defectRatePct)), 1),
-    onTimeDeliveryPct: round(average(operationsRecords.map((record) => record.onTimeDeliveryPct)), 1),
-    byDepartment: byDepartment.sort((left, right) => right.defectRatePct - left.defectRatePct),
-    highestDefectDepartment: [...byDepartment].sort((left, right) => right.defectRatePct - left.defectRatePct)[0] || null,
-    lowestUtilizationDepartment: [...byDepartment].sort((left, right) => left.utilizationPct - right.utilizationPct)[0] || null,
+    utilizationPct: round(averageOrNull(operationsRecords.map((record) => record.utilizationPct)), 1),
+    defectRatePct: round(averageOrNull(operationsRecords.map((record) => record.defectRatePct)), 1),
+    onTimeDeliveryPct: round(averageOrNull(operationsRecords.map((record) => record.onTimeDeliveryPct)), 1),
+    averageCycleTimeMinutes: round(averageOrNull(operationsRecords.map((record) => record.cycleTimeMinutes)), 1),
+    downtimeMinutes: optionalSum(operationsRecords, "downtimeMinutes"),
+    byDepartment: byDepartment.sort((left, right) => (right.defectRatePct ?? -Infinity) - (left.defectRatePct ?? -Infinity)),
+    highestDefectDepartment: [...byDepartment].filter((item) => item.defectRatePct !== null).sort((left, right) => right.defectRatePct - left.defectRatePct)[0] || null,
+    lowestUtilizationDepartment: [...byDepartment].filter((item) => item.utilizationPct !== null).sort((left, right) => left.utilizationPct - right.utilizationPct)[0] || null,
   };
 }
 
-export function assessCrossDomainPriorities(context, summaries = {}) {
-  const signals = [];
+const periodSpan = (records = [], field = "") => {
+  const months = [...new Set((records || []).map((record) => {
+    const date = new Date(record?.[field]);
+    return Number.isNaN(date.getTime()) ? null : `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
+  }).filter(Boolean))].sort();
+  if (!months.length) return "Reporting period unavailable";
+  return months.length === 1 ? months[0] : `${months[0]} to ${months.at(-1)}`;
+};
+
+export function assessDepartmentAttention(context = {}, summaries = {}) {
+  const entries = [];
+  const add = (domain, department, period, metrics, thresholdBreaches = [], relativeObservations = []) => {
+    if (!department || department === "Unspecified") return;
+    entries.push({ domain, department, period, metrics, thresholdBreaches, relativeObservations });
+  };
   const hr = summaries.hr || getEmployeeStatistics(context);
-  const sales = summaries.sales || getSalesSummary(context);
-  const finance = summaries.finance || getFinanceSummary(context);
-  const marketing = summaries.marketing || getMarketingSummary(context);
-  const operations = summaries.operations || getOperationsSummary(context);
-
   if (hr.available) {
-    if (hr.highestAttritionDepartment) {
-      signals.push({
-        domain: "HR",
-        department: hr.highestAttritionDepartment.department,
-        metric: "attrition rate",
-        value: hr.highestAttritionDepartment.attritionRate,
-        unit: "%",
-        benchmark: `${hr.attritionRate}% company-wide`,
-        benchmarkSource: "active HR records, company-wide average",
-        classification: "relative_difference",
-        supportedConcern: hr.highestAttritionDepartment.attritionRate > hr.attritionRate,
-        calculationStatus: "verified",
-        evidence: `${hr.highestAttritionDepartment.department} has the highest attrition rate at ${hr.highestAttritionDepartment.attritionRate}% versus ${hr.attritionRate}% company-wide.`,
-      });
-    }
-    if (hr.lowestPerformanceDepartment) {
-      signals.push({
-        domain: "HR",
-        department: hr.lowestPerformanceDepartment.department,
-        metric: "performance rating",
-        value: hr.lowestPerformanceDepartment.performanceRating,
-        unit: "/5",
-        benchmark: `${hr.averagePerformanceRating}/5 company-wide`,
-        benchmarkSource: "active HR records, company-wide average",
-        classification: "relative_difference",
-        supportedConcern: hr.lowestPerformanceDepartment.performanceRating < hr.averagePerformanceRating,
-        calculationStatus: "verified",
-        evidence: `${hr.lowestPerformanceDepartment.department} has the lowest average performance rating at ${hr.lowestPerformanceDepartment.performanceRating}/5 versus ${hr.averagePerformanceRating}/5 company-wide.`,
-      });
-    }
+    const period = hr.observedPeriod ? String(hr.observedPeriod).slice(0, 7) : periodSpan(context.employees || [], "snapshotDate");
+    (hr.departments || []).forEach((row) => {
+      const observations = [];
+      if (isFiniteMetric(row.performanceRating) && isFiniteMetric(hr.averagePerformanceRating) && row.performanceRating < hr.averagePerformanceRating) observations.push("performance rating below HR organization average");
+      if (isFiniteMetric(row.satisfaction) && isFiniteMetric(hr.averageSatisfaction) && row.satisfaction < hr.averageSatisfaction) observations.push("job satisfaction below HR organization average");
+      if (isFiniteMetric(row.attritionRate) && isFiniteMetric(hr.attritionRate) && row.attritionRate > hr.attritionRate) observations.push("attrition rate above HR organization average");
+      add("HR", row.department, period, {
+        distinctEmployeesObserved: row.observedEmployees ?? row.employees ?? null,
+        performanceRating: row.performanceRating ?? null,
+        jobSatisfaction: row.satisfaction ?? null,
+        monthlyAttritionEvents: row.attritionCount ?? null,
+        attritionRatePct: row.attritionRate ?? null,
+        inactiveAtPeriodEnd: row.currentInactiveCount ?? null,
+      }, [], observations);
+    });
   }
+  const sales = summaries.sales || getSalesSummary(context);
   if (sales.available) {
-    const belowTarget = (sales.byDepartment || []).filter((item) => item.attainmentPct < 100);
-    belowTarget.forEach((item) => signals.push({
-      domain: "Sales",
-      department: item.department,
-      metric: "target attainment",
-      value: item.attainmentPct,
-      unit: "%",
-      benchmark: "100% target",
-      severity: "benchmark",
-      benchmarkSource: "documented 100% sales target",
-      classification: "threshold_breach",
-      supportedConcern: true,
-      calculationStatus: "verified",
-      evidence: `${item.department} is at ${item.attainmentPct}% target attainment, below the 100% target.`,
-    }));
+    const period = periodSpan(context.salesRecords || [], "salesDate");
+    (sales.byDepartment || []).forEach((row) => {
+      const breaches = isFiniteMetric(row.attainmentPct) && row.attainmentPct < 100 ? ["assigned sales target attainment below 100%"] : [];
+      add("Sales", row.department, period, { revenue: row.revenue ?? null, assignedTarget: row.target ?? null, targetAttainmentPct: row.attainmentPct ?? null }, breaches, []);
+    });
   }
+  const finance = summaries.finance || getFinanceSummary(context);
   if (finance.available) {
-    (finance.byDepartment || []).filter((item) => item.netProfit < 0).forEach((item) => signals.push({
-      domain: "Finance",
-      department: item.department,
-      metric: "net profit",
-      value: item.netProfit,
-      unit: "currency",
-      benchmark: "0 break-even",
-      severity: "benchmark",
-      benchmarkSource: "0 currency break-even threshold",
-      classification: "threshold_breach",
-      supportedConcern: true,
-      calculationStatus: "verified",
-      evidence: `${item.department} reports net profit of ${formatCurrency(item.netProfit)}, below the 0 break-even benchmark.`,
-    }));
+    const period = periodSpan(context.financeRecords || [], "financeDate");
+    (finance.byDepartment || []).forEach((row) => {
+      const breaches = isFiniteMetric(row.netProfit) && row.netProfit < 0 ? ["net profit below break-even"] : [];
+      const observations = isFiniteMetric(row.profitMarginPct) && isFiniteMetric(finance.profitMarginPct) && row.profitMarginPct < finance.profitMarginPct
+        ? ["profit margin below finance organization average"] : [];
+      add("Finance", row.department, period, { revenue: row.revenue ?? null, operatingExpenses: row.expenses ?? null, netProfit: row.netProfit ?? null, profitMarginPct: row.profitMarginPct ?? null }, breaches, observations);
+    });
   }
-  if (marketing.available) {
-    (marketing.byChannel || []).filter((item) => item.roiPct < 0).forEach((item) => signals.push({
-      domain: "Marketing",
-      department: item.channel,
-      metric: "ROI",
-      value: item.roiPct,
-      unit: "%",
-      benchmark: "0% break-even",
-      severity: "benchmark",
-      benchmarkSource: "0% ROI break-even threshold",
-      classification: "threshold_breach",
-      supportedConcern: true,
-      calculationStatus: "verified",
-      evidence: `${item.channel} has ${item.roiPct}% ROI, below the 0% break-even benchmark.`,
-    }));
-  }
+  const operations = summaries.operations || getOperationsSummary(context);
   if (operations.available) {
-    const highestDefect = operations.highestDefectDepartment;
-    if (highestDefect && Number.isFinite(Number(highestDefect.defectRatePct))
-      && Number.isFinite(Number(operations.defectRatePct))
-      && highestDefect.defectRatePct > operations.defectRatePct) {
-      signals.push({
-        domain: "Operations",
-        department: highestDefect.department,
-        metric: "defect rate",
-        value: highestDefect.defectRatePct,
-        unit: "%",
-        benchmark: `${operations.defectRatePct}% organization average`,
-        benchmarkSource: "active Operations records, organization average",
-        severity: "relative",
-        classification: "relative_difference",
-        supportedConcern: true,
-        calculationStatus: "verified",
-        evidence: `${highestDefect.department} has the highest defect rate at ${highestDefect.defectRatePct}% versus ${operations.defectRatePct}% organization-wide.`,
-      });
-    }
+    const period = periodSpan(context.operationsRecords || [], "operationsDate");
+    (operations.byDepartment || []).forEach((row) => {
+      const observations = [];
+      if (isFiniteMetric(row.defectRatePct) && isFiniteMetric(operations.defectRatePct) && row.defectRatePct > operations.defectRatePct) observations.push("defect rate above operations organization average");
+      if (isFiniteMetric(row.utilizationPct) && isFiniteMetric(operations.utilizationPct) && row.utilizationPct < operations.utilizationPct) observations.push("capacity utilization below operations organization average");
+      if (isFiniteMetric(row.averageCycleTimeMinutes) && isFiniteMetric(operations.averageCycleTimeMinutes) && row.averageCycleTimeMinutes > operations.averageCycleTimeMinutes) observations.push("cycle time above operations organization average");
+      add("Operations", row.department, period, {
+        capacityUtilizationPct: row.utilizationPct ?? null,
+        defectRatePct: row.defectRatePct ?? null,
+        onTimeDeliveryPct: row.onTimeDeliveryPct ?? null,
+        averageCycleTimeMinutes: row.averageCycleTimeMinutes ?? null,
+        downtimeMinutes: row.downtimeMinutes ?? null,
+      }, [], observations);
+    });
+  }
+  const thresholdBreaches = entries.filter((entry) => entry.thresholdBreaches.length);
+  const selectedDepartment = thresholdBreaches.length === 1 ? thresholdBreaches[0] : null;
+  const missingDomains = Object.entries({ HR: hr, Sales: sales, Finance: finance, Operations: operations })
+    .filter(([, summary]) => !summary?.available)
+    .map(([domain, summary]) => ({ domain, reason: summary?.message || "No usable department-level data is available." }));
+  const marketing = summaries.marketing || getMarketingSummary(context);
+  if (!marketing?.available) missingDomains.push({ domain: "Marketing", reason: marketing?.message || "No usable marketing data is available." });
+  return {
+    available: entries.length > 0,
+    entries,
+    thresholdBreaches,
+    selectedDepartment,
+    missingDomains,
+    selectionRule: "A department is singled out only when exactly one department-domain row has an explicit breach: Sales target attainment below 100% of its assigned target, or Finance net profit below break-even. Relative HR and Operations observations are shown as context and do not decide the selection. Domain rows are not joined by matching department names.",
+    limitation: marketing?.available ? "Marketing results are channel-level and are not assigned to departments because the available data does not establish a department relationship." : null,
+  };
+}
+
+export function validateRiskEvidence(signals = []) {
+  const allowedDomains = new Set(["HR", "Sales", "Finance", "Marketing", "Operations"]);
+  const allowedAreaTypes = new Set(["Department", "Region", "Product", "Channel", "Organization"]);
+  const domainMetrics = {
+    HR: new Set(["Attrition rate", "Average performance rating", "Job satisfaction"]),
+    Sales: new Set(["Sales target attainment", "Sales revenue change"]),
+    Finance: new Set(["Net profit", "Profit margin"]),
+    Marketing: new Set(["Marketing ROI", "Conversion rate"]),
+    Operations: new Set(["Defect rate", "Capacity utilization", "Average cycle time"]),
+  };
+  const errors = [];
+  signals.forEach((signal, index) => {
+    if (!allowedDomains.has(signal?.domain)) errors.push(`Risk ${index + 1}: invalid domain.`);
+    if (!allowedAreaTypes.has(signal?.areaType)) errors.push(`Risk ${index + 1}: invalid area type.`);
+    if (typeof signal?.areaName !== "string" || !signal.areaName.trim() || signal.areaName === "Unspecified") errors.push(`Risk ${index + 1}: area name is missing or unspecified.`);
+    if (typeof signal?.metric !== "string" || !signal.metric.trim()) errors.push(`Risk ${index + 1}: metric is missing.`);
+    else if (Object.hasOwn(domainMetrics, signal.domain) && !domainMetrics[signal.domain].has(signal.metric)) errors.push(`Risk ${index + 1}: metric does not belong to ${signal.domain}.`);
+    if (signal?.domain === "Marketing" && signal.areaType !== "Channel") errors.push(`Risk ${index + 1}: Marketing evidence must identify a channel area.`);
+    if (["HR", "Finance", "Operations"].includes(signal?.domain) && signal.areaType !== "Department") errors.push(`Risk ${index + 1}: ${signal.domain} evidence must identify a department area.`);
+    if (signal?.domain === "Sales" && !["Department", "Organization"].includes(signal.areaType)) errors.push(`Risk ${index + 1}: Sales evidence must identify a department or organization area.`);
+    if (signal?.value === null || signal?.value === undefined || !Number.isFinite(Number(signal.value))) errors.push(`Risk ${index + 1}: metric value is not numeric.`);
+    if (typeof signal?.unit !== "string" || !signal.unit.trim()) errors.push(`Risk ${index + 1}: unit is missing.`);
+    if (typeof signal?.period !== "string" || !signal.period.trim()) errors.push(`Risk ${index + 1}: reporting period is missing.`);
+    if (typeof signal?.evidenceSource !== "string" || !signal.evidenceSource.trim()) errors.push(`Risk ${index + 1}: evidence source is missing.`);
+    if (typeof signal?.interpretation !== "string" || !signal.interpretation.trim()) errors.push(`Risk ${index + 1}: interpretation is missing.`);
+    if (!signal?.comparison || typeof signal.comparison.label !== "string" || !signal.comparison.label.trim()) errors.push(`Risk ${index + 1}: comparison basis is missing.`);
+    if (signal?.comparison && (signal.comparison.value === null || signal.comparison.value === undefined || !Number.isFinite(Number(signal.comparison.value)) || !signal.comparison.unit)) errors.push(`Risk ${index + 1}: comparison value or unit is invalid.`);
+    if (signal?.comparison && signal.unit !== signal.comparison.unit) errors.push(`Risk ${index + 1}: comparison uses an incompatible unit.`);
+    if (signal?.comparison?.period && signal.comparison.period !== signal.period) errors.push(`Risk ${index + 1}: comparison period does not match the risk period.`);
+    if (signal?.classification === "threshold_breach" && !["threshold", "break_even_threshold"].includes(signal?.comparison?.type)) errors.push(`Risk ${index + 1}: confirmed threshold classification has no configured threshold.`);
+    if (signal?.classification !== "threshold_breach" && ["threshold", "break_even_threshold"].includes(signal?.comparison?.type)) errors.push(`Risk ${index + 1}: threshold evidence is incorrectly labeled as a relative observation.`);
+  });
+  return { valid: errors.length === 0, errors };
+}
+
+export function assessCrossDomainPriorities(context = {}, summaries = {}) {
+  const summaryByDomain = {
+    HR: summaries.hr || getEmployeeStatistics(context),
+    Sales: summaries.sales || getSalesSummary(context),
+    Finance: summaries.finance || getFinanceSummary(context),
+    Marketing: summaries.marketing || getMarketingSummary(context),
+    Operations: summaries.operations || getOperationsSummary(context),
+  };
+  const signals = [];
+  const source = {
+    HR: "Deterministic analytics: getEmployeeStatistics (Employee / HR_Monthly)",
+    Sales: "Deterministic analytics: getSalesSummary (Sales_Monthly)",
+    Finance: "Deterministic analytics: getFinanceSummary (Finance_Monthly)",
+    Marketing: "Deterministic analytics: getMarketingSummary (Marketing_Campaigns)",
+    Operations: "Deterministic analytics: getOperationsSummary (Operations_Monthly)",
+  };
+  const observedHrPeriod = summaryByDomain.HR.observedPeriod;
+  const periods = {
+    HR: observedHrPeriod ? String(observedHrPeriod).slice(0, 7) : periodSpan(context.hrMonthlyRecords?.length ? context.hrMonthlyRecords : context.employees, context.hrMonthlyRecords?.length ? "Period" : "snapshotDate"),
+    Sales: periodSpan(context.salesRecords, "salesDate"),
+    Finance: periodSpan(context.financeRecords, "financeDate"),
+    Marketing: periodSpan(context.marketingRecords, "marketingDate"),
+    Operations: periodSpan(context.operationsRecords, "operationsDate"),
+  };
+  const add = (signal) => {
+    const candidate = { ...signal, areaName: String(signal.areaName || "").trim(), evidenceSource: source[signal.domain], benchmarkSource: signal.comparison?.source || signal.comparison?.label, period: signal.period || periods[signal.domain], calculationStatus: "verified" };
+    if (candidate.areaName === "Unspecified") return;
+    if (candidate.domain === "HR" && candidate.areaType === "Department" && (Array.isArray(context.hrMonthlyRecords) || Array.isArray(context.employees)) && !context.hrMonthlyRecords?.some((row) => row.Department === candidate.areaName) && !context.employees?.some((row) => row.department === candidate.areaName)) return;
+    if (candidate.domain === "Sales" && candidate.areaType === "Department" && Array.isArray(context.salesRecords) && !context.salesRecords.some((row) => row.department === candidate.areaName)) return;
+    if (candidate.domain === "Finance" && candidate.areaType === "Department" && Array.isArray(context.financeRecords) && !context.financeRecords.some((row) => row.department === candidate.areaName)) return;
+    if (candidate.domain === "Marketing" && candidate.areaType === "Channel" && Array.isArray(context.marketingRecords) && !context.marketingRecords.some((row) => row.channel === candidate.areaName)) return;
+    if (candidate.domain === "Operations" && candidate.areaType === "Department" && Array.isArray(context.operationsRecords) && !context.operationsRecords.some((row) => row.department === candidate.areaName)) return;
+    candidate.evidence = `${candidate.domain} — ${candidate.areaType} ${candidate.areaName}; ${candidate.metric}: ${candidate.value}${candidate.unit === "currency" ? ` ${context.dataset?.currencyCode || "currency"}` : candidate.unit}; period ${candidate.period}. ${candidate.interpretation} Source: ${candidate.evidenceSource}.`;
+    signals.push(candidate);
+  };
+
+  const hr = summaryByDomain.HR;
+  if (hr.available) {
+    const attrition = hr.highestAttritionDepartment;
+    if (attrition && isFiniteMetric(attrition.attritionRate) && isFiniteMetric(hr.attritionRate) && attrition.attritionRate > hr.attritionRate) add({
+      domain: "HR", areaType: "Department", areaName: attrition.department, metric: "Attrition rate", value: attrition.attritionRate, unit: "%",
+      comparison: { type: "relative_baseline", value: hr.attritionRate, unit: "%", label: "Organization attrition rate for the same reporting period; descriptive baseline, not a target", period: periods.HR },
+      classification: "relative_observation", severity: "relative_underperformance", supportedConcern: true,
+      interpretation: `${attrition.department} is above the organization attrition rate for the same period. This is a relative observation, not a threshold breach.`,
+    });
+    const performance = hr.lowestPerformanceDepartment;
+    if (performance && isFiniteMetric(performance.performanceRating) && isFiniteMetric(hr.averagePerformanceRating) && performance.performanceRating < hr.averagePerformanceRating) add({
+      domain: "HR", areaType: "Department", areaName: performance.department, metric: "Average performance rating", value: performance.performanceRating, unit: "/5",
+      comparison: { type: "relative_baseline", value: hr.averagePerformanceRating, unit: "/5", label: "Organization average for the same employee population; descriptive baseline, not a target", period: periods.HR },
+      classification: "relative_observation", severity: "relative_underperformance", supportedConcern: true,
+      interpretation: `${performance.department} is below the organization average for the same employee population. This is a relative observation, not a threshold breach.`,
+    });
+    const lowestSatisfaction = [...(hr.departments || [])].filter((item) => isFiniteMetric(item.satisfaction)).sort((left, right) => left.satisfaction - right.satisfaction)[0];
+    if (lowestSatisfaction && isFiniteMetric(hr.averageSatisfaction) && lowestSatisfaction.satisfaction < hr.averageSatisfaction) add({
+      domain: "HR", areaType: "Department", areaName: lowestSatisfaction.department, metric: "Job satisfaction", value: lowestSatisfaction.satisfaction, unit: "/5",
+      comparison: { type: "relative_baseline", value: hr.averageSatisfaction, unit: "/5", label: "Organization average for the same employee population; descriptive baseline, not a target", period: periods.HR },
+      classification: "relative_observation", severity: "relative_underperformance", supportedConcern: true,
+      interpretation: `${lowestSatisfaction.department} is below the organization average for the same employee population. This is a relative observation, not a threshold breach.`,
+    });
   }
 
-  const benchmarkSignals = signals.filter((signal) => signal.severity === "benchmark" && signal.supportedConcern);
-  const relativeConcerns = signals.filter((signal) => signal.classification === "relative_difference" && signal.supportedConcern);
-  const primaryConcern = benchmarkSignals.length === 1 && relativeConcerns.length === 0 ? benchmarkSignals[0] : null;
-  const availableDomains = [hr, sales, finance, marketing, operations].filter((summary) => summary.available).length;
+  const sales = summaryByDomain.Sales;
+  if (sales.available) {
+    (sales.byDepartment || []).filter((item) => isFiniteMetric(item.attainmentPct) && item.attainmentPct < 100).forEach((item) => add({
+      domain: "Sales", areaType: "Department", areaName: item.department, metric: "Sales target attainment", value: item.attainmentPct, unit: "%",
+      comparison: { type: "threshold", value: 100, unit: "%", label: "Assigned sales target attainment threshold", source: "Documented assigned Sales_Monthly target; sales revenue / assigned target; 100% means target met", period: periods.Sales },
+      classification: "threshold_breach", severity: "confirmed_threshold_breach", supportedConcern: true,
+      interpretation: `${item.department} is below its assigned sales target for the reporting period.`,
+    }));
+    if (sales.trend?.available && isFiniteMetric(sales.trend.changePct) && sales.trend.changePct < 0) add({
+      domain: "Sales", areaType: "Organization", areaName: "Organization", metric: "Sales revenue change", value: sales.trend.changePct, unit: "%",
+      comparison: { type: "historical_baseline", value: 0, unit: "%", label: "Change versus the earlier half of observed monthly periods; descriptive baseline, not a target", earlierAverage: sales.trend.earlierAverage, recentAverage: sales.trend.recentAverage, period: periods.Sales },
+      classification: "trend_observation", severity: "relative_underperformance", supportedConcern: true,
+      interpretation: `Average monthly sales revenue declined ${Math.abs(sales.trend.changePct)}% between the earlier and more recent observed periods. This is a trend observation, not a configured threshold breach.`,
+    });
+  }
+
+  const finance = summaryByDomain.Finance;
+  if (finance.available) (finance.byDepartment || []).filter((item) => isFiniteMetric(item.netProfit) && item.netProfit < 0).forEach((item) => add({
+    domain: "Finance", areaType: "Department", areaName: item.department, metric: "Net profit", value: item.netProfit, unit: context.dataset?.currencyCode || "currency",
+    comparison: { type: "break_even_threshold", value: 0, unit: context.dataset?.currencyCode || "currency", label: "Break-even threshold", source: "Net Profit = Revenue - Operating Expenses", period: periods.Finance },
+    classification: "threshold_breach", severity: "confirmed_threshold_breach", supportedConcern: true,
+    interpretation: `${item.department} has negative net profit over the stated reporting period, below the break-even threshold.`,
+  }));
+  if (finance.available && isFiniteMetric(finance.profitMarginPct)) (finance.byDepartment || []).filter((item) => isFiniteMetric(item.profitMarginPct) && item.profitMarginPct < finance.profitMarginPct).forEach((item) => add({
+    domain: "Finance", areaType: "Department", areaName: item.department, metric: "Profit margin", value: item.profitMarginPct, unit: "%",
+    comparison: { type: "relative_baseline", value: finance.profitMarginPct, unit: "%", label: "Organization profit margin for the same reporting period; descriptive baseline, not a target", period: periods.Finance },
+    classification: "relative_observation", severity: "relative_underperformance", supportedConcern: true,
+    interpretation: `${item.department} is below the organization profit margin for the same reporting period. This is a relative observation, not a threshold breach.`,
+  }));
+
+  const marketing = summaryByDomain.Marketing;
+  if (marketing.available) (marketing.byChannel || []).filter((item) => isFiniteMetric(item.roiPct) && item.roiPct < 0).forEach((item) => add({
+    domain: "Marketing", areaType: "Channel", areaName: item.channel, metric: "Marketing ROI", value: item.roiPct, unit: "%",
+    comparison: { type: "break_even_threshold", value: 0, unit: "%", label: "Break-even ROI threshold", source: "(Attributed revenue - marketing spend) / marketing spend", period: periods.Marketing },
+    classification: "threshold_breach", severity: "confirmed_threshold_breach", supportedConcern: true,
+    interpretation: `${item.channel} has negative ROI over the stated reporting period, below the break-even threshold.`,
+  }));
+  if (marketing.available && marketing.conversionRatePct !== null && marketing.conversionRatePct !== undefined && Number.isFinite(Number(marketing.conversionRatePct))) (marketing.byChannel || []).filter((item) => item.conversionRatePct !== null && item.conversionRatePct !== undefined && Number.isFinite(Number(item.conversionRatePct)) && item.conversionRatePct < marketing.conversionRatePct).forEach((item) => add({
+    domain: "Marketing", areaType: "Channel", areaName: item.channel, metric: "Conversion rate", value: item.conversionRatePct, unit: "%",
+    comparison: { type: "relative_baseline", value: marketing.conversionRatePct, unit: "%", label: "Organization conversion rate for the same reporting period; descriptive baseline, not a target", period: periods.Marketing },
+    classification: "relative_observation", severity: "relative_underperformance", supportedConcern: true,
+    interpretation: `${item.channel} is below the organization conversion rate for the same reporting period. This is a relative observation, not a threshold breach.`,
+  }));
+
+  const operations = summaryByDomain.Operations;
+  const highestDefect = operations.highestDefectDepartment;
+  if (operations.available && highestDefect && highestDefect.defectRatePct !== null && highestDefect.defectRatePct !== undefined && operations.defectRatePct !== null && operations.defectRatePct !== undefined && Number.isFinite(Number(highestDefect.defectRatePct)) && Number.isFinite(Number(operations.defectRatePct)) && highestDefect.defectRatePct > operations.defectRatePct) add({
+    domain: "Operations", areaType: "Department", areaName: highestDefect.department, metric: "Defect rate", value: highestDefect.defectRatePct, unit: "%",
+    comparison: { type: "relative_baseline", value: operations.defectRatePct, unit: "%", label: "Organization defect rate for the same reporting period; descriptive baseline, not a target", period: periods.Operations },
+    classification: "relative_observation", severity: "relative_underperformance", supportedConcern: true,
+    interpretation: `${highestDefect.department} is above the organization defect rate for the same reporting period. This is a relative observation, not a threshold breach.`,
+  });
+  if (operations.available) {
+    const lowestUtilization = [...(operations.byDepartment || [])].filter((item) => item.utilizationPct !== null && item.utilizationPct !== undefined && Number.isFinite(Number(item.utilizationPct))).sort((left, right) => left.utilizationPct - right.utilizationPct)[0];
+    if (lowestUtilization && operations.utilizationPct !== null && operations.utilizationPct !== undefined && Number.isFinite(Number(operations.utilizationPct)) && lowestUtilization.utilizationPct < operations.utilizationPct) add({
+      domain: "Operations", areaType: "Department", areaName: lowestUtilization.department, metric: "Capacity utilization", value: lowestUtilization.utilizationPct, unit: "%",
+      comparison: { type: "relative_baseline", value: operations.utilizationPct, unit: "%", label: "Organization capacity utilization for the same reporting period; descriptive baseline, not a target", period: periods.Operations },
+      classification: "relative_observation", severity: "relative_underperformance", supportedConcern: true,
+      interpretation: `${lowestUtilization.department} is below the organization utilization rate for the same reporting period. This is a relative observation, not a threshold breach.`,
+    });
+    const highestCycleTime = [...(operations.byDepartment || [])].filter((item) => item.averageCycleTimeMinutes !== null && item.averageCycleTimeMinutes !== undefined && Number.isFinite(Number(item.averageCycleTimeMinutes))).sort((left, right) => right.averageCycleTimeMinutes - left.averageCycleTimeMinutes)[0];
+    const averageCycleTime = averageOrNull((context.operationsRecords || []).map((row) => row.cycleTimeMinutes));
+    if (highestCycleTime && averageCycleTime !== null && highestCycleTime.averageCycleTimeMinutes > averageCycleTime) add({
+      domain: "Operations", areaType: "Department", areaName: highestCycleTime.department, metric: "Average cycle time", value: highestCycleTime.averageCycleTimeMinutes, unit: "minutes",
+      comparison: { type: "relative_baseline", value: round(averageCycleTime, 1), unit: "minutes", label: "Organization average cycle time for the same reporting period; descriptive baseline, not a target", period: periods.Operations },
+      classification: "relative_observation", severity: "relative_underperformance", supportedConcern: true,
+      interpretation: `${highestCycleTime.department} is above the organization average cycle time for the same reporting period. This is a relative observation, not a threshold breach.`,
+    });
+  }
+
+  const uniqueSignals = [...new Map(signals.map((signal) => [`${signal.domain}|${signal.areaType}|${signal.areaName}|${signal.metric}|${signal.period}`, signal])).values()];
+  const validation = validateRiskEvidence(uniqueSignals);
+  const validSignals = validation.valid ? uniqueSignals : [];
+  const confirmed = validSignals.filter((signal) => signal.classification === "threshold_breach");
+  const relative = validSignals.filter((signal) => signal.classification !== "threshold_breach");
+  const primaryConcern = confirmed.length === 1 && relative.length === 0 ? confirmed[0] : null;
+  const availableDomains = Object.values(summaryByDomain).filter((summary) => summary?.available).length;
+  const missingDomains = Object.entries(summaryByDomain).filter(([, summary]) => !summary?.available).map(([domain, summary]) => ({ domain, reason: summary?.message || "No usable records are available." }));
 
   return {
-    available: signals.length > 0,
+    available: validSignals.length > 0,
     availableDomains,
-    signals,
+    missingDomains,
+    signals: validSignals,
     primaryConcern,
-    selectionStatus: primaryConcern ? "selected_benchmark_signal" : signals.length ? "no_single_defensible_priority" : "insufficient_evidence",
-    limitation: "Metrics are not combined into a composite score because their definitions and units are not directly comparable. Benchmark breaches are shown separately from relative indicators.",
+    validation,
+    selectionStatus: !validation.valid ? "invalid_evidence" : primaryConcern ? "selected_single_threshold_breach" : validSignals.length ? "no_single_defensible_priority" : availableDomains ? "no_risk_rule_triggered" : "insufficient_data",
+    limitation: "Threshold breaches and relative observations are kept separate. Metrics with incompatible units are not ranked against each other and are not combined into a composite score.",
   };
 }
-
 export function compareEmployeeAndSales(context, employeeStats, salesSummary) {
   if (!employeeStats?.available || !salesSummary?.available) {
     return { available: false, message: "Both HR and sales records are required for this comparison." };
@@ -485,6 +826,47 @@ export function compareEmployeeAndSales(context, employeeStats, salesSummary) {
     .toLowerCase()
     .replace(/\b(department|division|team)\b/g, "")
     .replace(/[^a-z0-9]/g, "");
+
+  if (Array.isArray(context.hrMonthlyRecords) && context.hrMonthlyRecords.length) {
+    const monthKey = (value) => {
+      const date = new Date(value);
+      return Number.isNaN(date.getTime()) ? "" : `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
+    };
+    const hrGroups = new Map();
+    context.hrMonthlyRecords.forEach((row) => {
+      const period = monthKey(row.Period);
+      const department = normalizeDepartment(row.Department);
+      if (!period || !department || !Number.isFinite(Number(row.PerformanceRating))) return;
+      const key = `${period}|${department}`;
+      const bucket = hrGroups.get(key) || { period, department, sum: 0, count: 0 };
+      bucket.sum += Number(row.PerformanceRating);
+      bucket.count += 1;
+      hrGroups.set(key, bucket);
+    });
+    const salesGroups = new Map();
+    (context.salesRecords || []).forEach((row) => {
+      const period = monthKey(row.salesDate);
+      const department = normalizeDepartment(row.department);
+      if (!period || !department || !Number.isFinite(Number(row.revenue))) return;
+      const key = `${period}|${department}`;
+      const bucket = salesGroups.get(key) || { revenue: 0 };
+      bucket.revenue += Number(row.revenue);
+      salesGroups.set(key, bucket);
+    });
+    const monthlyPairs = [...hrGroups.entries()]
+      .filter(([key]) => salesGroups.has(key))
+      .map(([key, hr]) => ({ x: hr.sum / hr.count, y: salesGroups.get(key).revenue, period: hr.period, department: hr.department }));
+    return {
+      available: true,
+      correlation: calculateCorrelation(monthlyPairs),
+      comparedDepartments: new Set(monthlyPairs.map((pair) => pair.department)).size,
+      comparedPeriods: new Set(monthlyPairs.map((pair) => pair.period)).size,
+      comparableObservations: monthlyPairs.length,
+      joinKeys: ["Period", "Department"],
+      revenueSource: "Sales_Monthly",
+    };
+  }
+
   const salesByDepartment = new Map(
     (salesSummary.byDepartment || []).map((item) => [normalizeDepartment(item.department), item])
   );
@@ -700,11 +1082,11 @@ export function analyzeHrQuestion(context, message = "") {
     })).sort((a, b) => b.averageMonthlyIncome - a.averageMonthlyIncome);
 
     const findings = [
-      `Average monthly income across employees is $${formatCurrency(avgIncome)}.`,
-      `Total monthly payroll expense across ${employees.length} employees is $${formatCurrency(round(totalIncome, 2))}.`,
+      `Average monthly income across employees is ${currencySymbol(context)}${formatCurrency(avgIncome)}.`,
+      `Total monthly payroll expense across ${employees.length} employees is ${currencySymbol(context)}${formatCurrency(round(totalIncome, 2))}.`,
     ];
     if (deptIncome.length) {
-      findings.push(`Highest paying department on average: ${deptIncome[0].department} ($${formatCurrency(deptIncome[0].averageMonthlyIncome)}/month).`);
+      findings.push(`Highest paying department on average: ${deptIncome[0].department} (${currencySymbol(context)}${formatCurrency(deptIncome[0].averageMonthlyIncome)}/month).`);
     }
 
     return {
@@ -759,13 +1141,13 @@ export function analyzeSalesQuestion(context, message = "") {
   if (/\b(risk|risks|underperform|warning|attention)\b/i.test(msg)) {
     const risks = [];
     if (summary.bottomDepartment) {
-      risks.push(`${summary.bottomDepartment.department} has the lowest sales revenue at $${formatCurrency(summary.bottomDepartment.revenue)} and ${formatPercent(summary.bottomDepartment.attainmentPct)} target attainment.`);
+      risks.push(`${summary.bottomDepartment.department} has the lowest sales revenue at ${currencySymbol(context)}${formatCurrency(summary.bottomDepartment.revenue)} and ${formatPercent(summary.bottomDepartment.attainmentPct)} target attainment.`);
     }
     if (summary.trend?.available && summary.trend.direction === "down") {
       risks.push(`Recorded sales revenue is down ${Math.abs(summary.trend.changePct)}% versus the earlier available period.`);
     }
     if (!risks.length) {
-      risks.push(`No sales risk indicator exceeded the available evidence thresholds; total revenue is $${formatCurrency(summary.totalRevenue)} with ${formatPercent(summary.targetAttainmentPct)} target attainment.`);
+      risks.push(`No sales risk indicator exceeded the available evidence thresholds; total revenue is ${currencySymbol(context)}${formatCurrency(summary.totalRevenue)} with ${formatPercent(summary.targetAttainmentPct)} target attainment.`);
     }
     return {
       agent: "Sales Agent",
@@ -818,7 +1200,7 @@ export function analyzeSalesQuestion(context, message = "") {
         unsupportedReason: "The active dataset does not contain populated region data in sales records.",
         findings: [
           "The active dataset does not contain regional sales breakdown data (the 'region' field is not populated).",
-          `However, total sales revenue across all departments is $${formatCurrency(summary.totalRevenue)} with ${formatPercent(summary.targetAttainmentPct)} target attainment.`,
+          `However, total sales revenue across all departments is ${currencySymbol(context)}${formatCurrency(summary.totalRevenue)} with ${formatPercent(summary.targetAttainmentPct)} target attainment.`,
         ],
         metrics: { totalRevenue: summary.totalRevenue, byDepartment: summary.byDepartment },
       };
@@ -833,8 +1215,8 @@ export function analyzeSalesQuestion(context, message = "") {
     const topRegion = byRegion[0];
     const pct = summary.totalRevenue ? round((topRegion.revenue / summary.totalRevenue) * 100, 1) : 0;
     const findings = [
-      `${topRegion.region} region generated the highest sales revenue at $${formatCurrency(topRegion.revenue)} (${pct}% of total sales revenue).`,
-      `Regional sales breakdown:\n${byRegion.map((r) => `- ${r.region}: $${formatCurrency(r.revenue)} (${r.orders} orders)`).join("\n")}`,
+      `${topRegion.region} region generated the highest sales revenue at ${currencySymbol(context)}${formatCurrency(topRegion.revenue)} (${pct}% of total sales revenue).`,
+      `Regional sales breakdown:\n${byRegion.map((r) => `- ${r.region}: ${currencySymbol(context)}${formatCurrency(r.revenue)} (${r.orders} orders)`).join("\n")}`,
     ];
 
     return {
@@ -857,7 +1239,7 @@ export function analyzeSalesQuestion(context, message = "") {
         unsupportedReason: "The active dataset does not contain populated product category data.",
         findings: [
           "The active dataset does not contain product category breakdown data (the 'productCategory' field is empty).",
-          `Total sales revenue across departments is $${formatCurrency(summary.totalRevenue)}.`,
+          `Total sales revenue across departments is ${currencySymbol(context)}${formatCurrency(summary.totalRevenue)}.`,
         ],
         metrics: { totalRevenue: summary.totalRevenue },
       };
@@ -871,8 +1253,8 @@ export function analyzeSalesQuestion(context, message = "") {
 
     const topCategory = byCategory[0];
     const findings = [
-      `Top performing product category is ${topCategory.category} with $${formatCurrency(topCategory.revenue)} in revenue (${topCategory.unitsSold} units sold).`,
-      `Product category breakdown:\n${byCategory.map((c) => `- ${c.category}: $${formatCurrency(c.revenue)} (${c.unitsSold} units)`).join("\n")}`,
+      `Top performing product category is ${topCategory.category} with ${currencySymbol(context)}${formatCurrency(topCategory.revenue)} in revenue (${topCategory.unitsSold} units sold).`,
+      `Product category breakdown:\n${byCategory.map((c) => `- ${c.category}: ${currencySymbol(context)}${formatCurrency(c.revenue)} (${c.unitsSold} units)`).join("\n")}`,
     ];
 
     return {
@@ -889,13 +1271,13 @@ export function analyzeSalesQuestion(context, message = "") {
     const topDept = summary.topDepartment;
     const botDept = summary.bottomDepartment;
     const findings = [
-      `Total sales revenue across all ${summary.recordCount} sales records is $${formatCurrency(summary.totalRevenue)} against a target of $${formatCurrency(summary.totalTarget)} (${formatPercent(summary.targetAttainmentPct)} target attainment).`,
+      `Total sales revenue across all ${summary.recordCount} sales records is ${currencySymbol(context)}${formatCurrency(summary.totalRevenue)} against a target of ${currencySymbol(context)}${formatCurrency(summary.totalTarget)} (${formatPercent(summary.targetAttainmentPct)} target attainment).`,
     ];
     if (topDept) {
-      findings.push(`${topDept.department} department generated the highest sales revenue ($${formatCurrency(topDept.revenue)}, ${topDept.attainmentPct}% target attainment).`);
+      findings.push(`${topDept.department} department generated the highest sales revenue (${currencySymbol(context)}${formatCurrency(topDept.revenue)}, ${topDept.attainmentPct}% target attainment).`);
     }
     if (botDept && botDept.department !== topDept?.department) {
-      findings.push(`${botDept.department} department generated the lowest sales revenue ($${formatCurrency(botDept.revenue)}, ${botDept.attainmentPct}% target attainment).`);
+      findings.push(`${botDept.department} department generated the lowest sales revenue (${currencySymbol(context)}${formatCurrency(botDept.revenue)}, ${botDept.attainmentPct}% target attainment).`);
     }
     if (summary.trend?.available) {
       findings.push(`Sales revenue trend is ${summary.trend.direction} by ${Math.abs(summary.trend.changePct)}% compared to earlier available periods.`);
@@ -912,9 +1294,9 @@ export function analyzeSalesQuestion(context, message = "") {
   }
 
   const defaultFindings = [
-    `Total sales revenue is $${formatCurrency(summary.totalRevenue)} across ${summary.recordCount} records, with ${formatPercent(summary.targetAttainmentPct)} target attainment.`,
+    `Total sales revenue is ${currencySymbol(context)}${formatCurrency(summary.totalRevenue)} across ${summary.recordCount} records, with ${formatPercent(summary.targetAttainmentPct)} target attainment.`,
   ];
-  if (summary.topDepartment) defaultFindings.push(`${summary.topDepartment.department} department generated the highest sales revenue ($${formatCurrency(summary.topDepartment.revenue)}).`);
+  if (summary.topDepartment) defaultFindings.push(`${summary.topDepartment.department} department generated the highest sales revenue (${currencySymbol(context)}${formatCurrency(summary.topDepartment.revenue)}).`);
   if (summary.trend?.available) defaultFindings.push(`Revenue trend is ${summary.trend.direction} by ${Math.abs(summary.trend.changePct)}%.`);
 
   return {
@@ -952,12 +1334,12 @@ export function analyzeFinanceQuestion(context, message = "") {
     const highestExpenseDept = deptsByExpense[0];
 
     const findings = [
-      `Total financial expenses across all departments equal $${formatCurrency(summary.totalExpenses)}.`,
+      `Total financial expenses across all departments equal ${currencySymbol(context)}${formatCurrency(summary.totalExpenses)}.`,
     ];
     if (highestExpenseDept) {
-      findings.push(`${highestExpenseDept.department} department incurred the highest total expenses at $${formatCurrency(highestExpenseDept.expenses)} (Revenue: $${formatCurrency(highestExpenseDept.revenue)}, Net Profit: $${formatCurrency(highestExpenseDept.netProfit)}).`);
+      findings.push(`${highestExpenseDept.department} department incurred the highest total expenses at ${currencySymbol(context)}${formatCurrency(highestExpenseDept.expenses)} (Revenue: ${currencySymbol(context)}${formatCurrency(highestExpenseDept.revenue)}, Net Profit: ${currencySymbol(context)}${formatCurrency(highestExpenseDept.netProfit)}).`);
     }
-    findings.push(`Expenses breakdown by department:\n${deptsByExpense.map((d) => `- ${d.department}: $${formatCurrency(d.expenses)} in expenses`).join("\n")}`);
+    findings.push(`Expenses breakdown by department:\n${deptsByExpense.map((d) => `- ${d.department}: ${currencySymbol(context)}${formatCurrency(d.expenses)} in expenses`).join("\n")}`);
 
     return {
       agent: "Finance Agent",
@@ -975,11 +1357,11 @@ export function analyzeFinanceQuestion(context, message = "") {
     const highestProfitDept = deptsByProfit[0];
 
     const findings = [
-      `Total net profit is $${formatCurrency(summary.netProfit)} on total revenue of $${formatCurrency(summary.totalRevenue)} (${summary.profitMarginPct}% profit margin).`,
+      `Total net profit is ${currencySymbol(context)}${formatCurrency(summary.netProfit)} on total revenue of ${currencySymbol(context)}${formatCurrency(summary.totalRevenue)} (${summary.profitMarginPct}% profit margin).`,
     ];
-    if (highestProfitDept) findings.push(`${highestProfitDept.department} department generated the highest net profit ($${formatCurrency(highestProfitDept.netProfit)}).`);
+    if (highestProfitDept) findings.push(`${highestProfitDept.department} department generated the highest net profit (${currencySymbol(context)}${formatCurrency(highestProfitDept.netProfit)}).`);
     if (lowestProfitDept && lowestProfitDept.department !== highestProfitDept?.department) {
-      findings.push(`${lowestProfitDept.department} department generated the lowest net profit ($${formatCurrency(lowestProfitDept.netProfit)}).`);
+      findings.push(`${lowestProfitDept.department} department generated the lowest net profit (${currencySymbol(context)}${formatCurrency(lowestProfitDept.netProfit)}).`);
     }
     if (summary.trend?.available) {
       findings.push(`Net profit trend is ${summary.trend.direction} by ${Math.abs(summary.trend.changePct)}% across available financial periods.`);
@@ -996,9 +1378,9 @@ export function analyzeFinanceQuestion(context, message = "") {
   }
 
   const defaultFindings = [
-    `Finance records show total revenue of $${formatCurrency(summary.totalRevenue)}, total expenses of $${formatCurrency(summary.totalExpenses)}, and net profit of $${formatCurrency(summary.netProfit)} (${summary.profitMarginPct}% margin).`,
+    `Finance records show total revenue of ${currencySymbol(context)}${formatCurrency(summary.totalRevenue)}, total expenses of ${currencySymbol(context)}${formatCurrency(summary.totalExpenses)}, and net profit of ${currencySymbol(context)}${formatCurrency(summary.netProfit)} (${summary.profitMarginPct}% margin).`,
   ];
-  if (summary.lowestProfitDepartment) defaultFindings.push(`${summary.lowestProfitDepartment.department} department has the lowest net profit ($${formatCurrency(summary.lowestProfitDepartment.netProfit)}).`);
+  if (summary.lowestProfitDepartment) defaultFindings.push(`${summary.lowestProfitDepartment.department} department has the lowest net profit (${currencySymbol(context)}${formatCurrency(summary.lowestProfitDepartment.netProfit)}).`);
 
   return {
     agent: "Finance Agent",
@@ -1048,20 +1430,27 @@ export function analyzeMarketingQuestion(context, message = "") {
       const spend = sum(rows.map((r) => r.spend));
       const revenue = sum(rows.map((r) => r.revenue));
       const conversions = sum(rows.map((r) => r.conversions));
-      const roiPct = spend ? round(((revenue - spend) / spend) * 100, 1) : 0;
+      const roiPct = spend ? round(((revenue - spend) / spend) * 100, 1) : null;
       return { campaign, spend: round(spend, 2), revenue: round(revenue, 2), conversions: round(conversions), roiPct };
-    }).sort((a, b) => b.roiPct - a.roiPct);
+    });
 
-    const topCampaign = byCampaign[0];
-    const botCampaign = byCampaign.at(-1);
+    const rankedCampaigns = byCampaign.filter((campaign) => campaign.roiPct !== null).sort((a, b) => b.roiPct - a.roiPct);
+    if (!rankedCampaigns.length) return {
+      agent: "Marketing Agent", available: true, canAnswer: false,
+      unsupportedReason: "Campaign ROI cannot be calculated because all available campaign spend values are zero or missing.",
+      findings: ["Campaign ROI is unavailable because the spend denominator is zero or missing for every campaign."],
+      metrics: { byCampaign, recordCount: summary.recordCount },
+    };
+    const topCampaign = rankedCampaigns[0];
+    const botCampaign = rankedCampaigns.at(-1);
 
     const findings = [
-      `Top performing marketing campaign is "${topCampaign.campaign}" with an ROI of ${topCampaign.roiPct}% (Attributed Revenue: $${formatCurrency(topCampaign.revenue)}, Spend: $${formatCurrency(topCampaign.spend)}, Conversions: ${topCampaign.conversions}).`,
+      `Top performing marketing campaign is "${topCampaign.campaign}" with an ROI of ${topCampaign.roiPct}% (Attributed Revenue: ${currencySymbol(context)}${formatCurrency(topCampaign.revenue)}, Spend: ${currencySymbol(context)}${formatCurrency(topCampaign.spend)}, Conversions: ${topCampaign.conversions}).`,
     ];
     if (botCampaign && botCampaign.campaign !== topCampaign.campaign) {
       findings.push(`Lowest performing campaign is "${botCampaign.campaign}" with an ROI of ${botCampaign.roiPct}%.`);
     }
-    findings.push(`Campaign performance breakdown:\n${byCampaign.map((c) => `- ${c.campaign}: ${c.roiPct}% ROI ($${formatCurrency(c.revenue)} revenue from $${formatCurrency(c.spend)} spend)`).join("\n")}`);
+    findings.push(`Campaign performance breakdown:\n${byCampaign.map((c) => `- ${c.campaign}: ${c.roiPct}% ROI (${currencySymbol(context)}${formatCurrency(c.revenue)} revenue from ${currencySymbol(context)}${formatCurrency(c.spend)} spend)`).join("\n")}`);
 
     return {
       agent: "Marketing Agent",
@@ -1182,10 +1571,10 @@ export function analyzeMarketingQuestion(context, message = "") {
     const byRevenue = [...summary.byChannel].sort((left, right) => right.revenue - left.revenue);
     const revenueWinner = asksRevenue ? (/\blowest|bottom|least\b/i.test(msg) ? byRevenue.at(-1) : byRevenue[0]) : null;
     const findings = [
-      `Total marketing spend is $${formatCurrency(summary.spend)} generating $${formatCurrency(summary.revenue)} attributed revenue and ${summary.conversions} conversions.`,
+      `Total marketing spend is ${currencySymbol(context)}${formatCurrency(summary.spend)} generating ${currencySymbol(context)}${formatCurrency(summary.revenue)} attributed revenue and ${summary.conversions} conversions.`,
     ];
     if (asksRevenue && revenueWinner) {
-      findings.unshift(`${revenueWinner.channel} generated the ${/\blowest|bottom|least\b/i.test(msg) ? "lowest" : "highest"} marketing revenue at $${formatCurrency(revenueWinner.revenue)}.`);
+      findings.unshift(`${revenueWinner.channel} generated the ${/\blowest|bottom|least\b/i.test(msg) ? "lowest" : "highest"} marketing revenue at ${currencySymbol(context)}${formatCurrency(revenueWinner.revenue)}.`);
       return {
         agent: "Marketing Agent",
         available: true,
@@ -1204,7 +1593,7 @@ export function analyzeMarketingQuestion(context, message = "") {
       };
     }
     if (topChannel) {
-      findings.push(`${topChannel.channel} is the best performing marketing channel with ${topChannel.roiPct}% ROI ($${formatCurrency(topChannel.revenue)} revenue on $${formatCurrency(topChannel.spend)} spend).`);
+      findings.push(`${topChannel.channel} is the best performing marketing channel with ${topChannel.roiPct}% ROI (${currencySymbol(context)}${formatCurrency(topChannel.revenue)} revenue on ${currencySymbol(context)}${formatCurrency(topChannel.spend)} spend).`);
     }
     if (botChannel && botChannel.channel !== topChannel?.channel) {
       findings.push(`${botChannel.channel} is the lowest performing channel with ${botChannel.roiPct}% ROI.`);
@@ -1222,8 +1611,8 @@ export function analyzeMarketingQuestion(context, message = "") {
 
   if (/\b(conversion|conversions|conversion rate|spend|clicks|impressions)\b/i.test(msg)) {
     const findings = [
-      `Marketing campaigns drove a total of ${summary.conversions} conversions from a total spend of $${formatCurrency(summary.spend)}.`,
-      `Total attributed revenue from marketing is $${formatCurrency(summary.revenue)}.`,
+      `Marketing campaigns drove a total of ${summary.conversions} conversions from a total spend of ${currencySymbol(context)}${formatCurrency(summary.spend)}.`,
+      `Total attributed revenue from marketing is ${currencySymbol(context)}${formatCurrency(summary.revenue)}.`,
     ];
     if (summary.topChannel) findings.push(`Top channel by ROI is ${summary.topChannel.channel} (${summary.topChannel.roiPct}% ROI).`);
 
@@ -1238,7 +1627,7 @@ export function analyzeMarketingQuestion(context, message = "") {
   }
 
   const defaultFindings = [
-    `Marketing records show $${formatCurrency(summary.spend)} total spend, $${formatCurrency(summary.revenue)} attributed revenue, and ${summary.conversions} total conversions.`,
+    `Marketing records show ${currencySymbol(context)}${formatCurrency(summary.spend)} total spend, ${currencySymbol(context)}${formatCurrency(summary.revenue)} attributed revenue, and ${summary.conversions} total conversions.`,
   ];
   if (summary.topChannel) defaultFindings.push(`${summary.topChannel.channel} has the highest measured ROI (${summary.topChannel.roiPct}%).`);
 

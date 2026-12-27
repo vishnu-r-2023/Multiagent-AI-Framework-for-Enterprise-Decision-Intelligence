@@ -352,18 +352,18 @@ async function runTests() {
     assert.strictEqual(buildQueryPlan("How is performance?", mockContext).missingInformation[0], "The business domain is not clear.");
   });
 
-  test("Broad management questions use cross-domain prioritization", () => {
-    for (const question of [
-      "Which department needs the most attention?",
-      "What is our biggest business problem?",
-      "Where are we underperforming?",
-      "What should management focus on first?",
-      "Which area has the greatest risk?",
-    ]) {
-      assert.strictEqual(detectIntent(question), "business_prioritization");
-      assert.strictEqual(buildQueryPlan(question, mockContext).task, "business prioritization");
+  test("risk, department attention, and executive summary receive distinct routes", () => {
+    const questions = [
+      ["Identify the biggest business risks.", "risk_analysis", "risk identification"],
+      ["Give me an executive summary of my organization.", "executive", "executive summary"],
+      ["Which department needs the most attention?", "department_prioritization", "department prioritization"],
+    ];
+    for (const [question, intent, task] of questions) {
+      assert.strictEqual(detectIntent(question), intent);
+      assert.strictEqual(buildQueryPlan(question, mockContext).task, task);
+      assert.ok(selectAgents(question, mockContext, intent).length > 1);
     }
-    assert.ok(selectAgents("Which department needs the most attention?", mockContext, "business_prioritization").length > 1);
+    assert.strictEqual(buildQueryPlan("Analyze sales performance.", mockContext).task, "sales analysis");
   });
 
   test("Cross-domain priorities expose benchmark evidence without a composite score", () => {
@@ -374,17 +374,18 @@ async function runTests() {
     assert.ok(priorities.limitation.includes("not combined into a composite score"));
   });
 
-  test("Single-domain prioritization still runs the cross-domain analyst contract", () => {
+  test("Department prioritization still runs the cross-domain analyst contract when only HR data exists", () => {
     const hrOnly = { employees: mockContext.employees, salesRecords: [], marketingRecords: [], financeRecords: [], operationsRecords: [] };
     const result = runDataAnalystAgent(hrOnly, [], "Which department needs the most attention?");
     assert.ok(result.data.priorities.available);
+    assert.ok(result.data.departmentPriorities.available);
     assert.strictEqual(result.data.priorities.availableDomains, 1);
   });
 
   test("Cross-domain response states when evidence cannot select one priority", () => {
     const result = runExecutiveAgent({
-      message: "Which department needs the most attention?",
-      queryPlan: { task: "business prioritization", originalQuestion: "Which department needs the most attention?" },
+      message: "Identify the biggest business risks.",
+      queryPlan: { task: "risk identification", originalQuestion: "Identify the biggest business risks." },
       findings: [{
         agent: "Data Analyst Agent",
         available: true,
@@ -393,7 +394,10 @@ async function runTests() {
           priorities: {
             available: true,
             selectionStatus: "no_single_defensible_priority",
-            signals: [{ domain: "HR", department: "Sales", metric: "attrition rate", value: 10, unit: "%", benchmark: "8% company-wide", evidence: "Sales has higher attrition." }],
+            validation: { valid: true, errors: [] },
+            availableDomains: 2,
+            missingDomains: [],
+            signals: [{ domain: "HR", areaType: "Department", areaName: "Sales", metric: "Attrition rate", value: 10, unit: "%", period: "2026-09", evidenceSource: "Deterministic HR analytics", comparison: { type: "relative_baseline", value: 8, unit: "%", label: "Organization rate for same period; descriptive baseline, not a target", period: "2026-09" }, classification: "relative_observation", severity: "relative_underperformance", interpretation: "Sales is above the organization attrition rate for the same period." }],
             primaryConcern: null,
           },
         },
@@ -419,7 +423,7 @@ async function runTests() {
       },
     });
     assert.strictEqual(priorities.signals.length, 0);
-    assert.strictEqual(priorities.selectionStatus, "insufficient_evidence");
+    assert.strictEqual(priorities.selectionStatus, "no_risk_rule_triggered");
   });
 
   test("Cross-domain risk selection does not rank incompatible relative differences against a threshold breach", () => {
@@ -442,7 +446,7 @@ async function runTests() {
     assert.strictEqual(priorities.primaryConcern, null);
     assert.strictEqual(priorities.selectionStatus, "no_single_defensible_priority");
     assert.ok(priorities.signals.every((signal) => signal.calculationStatus === "verified"));
-    assert.ok(priorities.signals.some((signal) => signal.classification === "relative_difference"));
+    assert.ok(priorities.signals.some((signal) => signal.classification === "relative_observation"));
     assert.ok(priorities.signals.some((signal) => signal.classification === "threshold_breach"));
   });
 
@@ -618,7 +622,8 @@ async function runTests() {
   });
 
   test("Broad business risks route to prioritization without domain clarification", () => {
-    assert.strictEqual(detectIntent("Identify the biggest business risks."), "business_prioritization");
+    assert.strictEqual(detectIntent("Identify the biggest business risks."), "risk_analysis");
+    assert.strictEqual(buildQueryPlan("Identify the biggest business risks.", mockContext).task, "risk identification");
   });
 
   test("A domain clarification answer preserves the pending operation", () => {

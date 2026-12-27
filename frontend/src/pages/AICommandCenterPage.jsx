@@ -11,6 +11,20 @@ const EXAMPLES = [
   "Compare sales and employee performance.",
   "Identify the biggest business risks.",
 ];
+const AGENT_NAMES = ["Orchestrator Agent", "HR Agent", "Sales Agent", "Finance Agent", "Marketing Agent", "Operations Agent", "Data Analyst Agent", "Executive Insight Agent"];
+const initialWorkflow = AGENT_NAMES.map((agent) => ({ agent, status: "pending" }));
+const workflowIcon = (status) => ({
+  pending: "radio_button_unchecked",
+  running: "progress_activity",
+  completed: "check_circle",
+  completed_with_warnings: "warning",
+  failed: "error_outline",
+  skipped: "skip_next",
+}[status] || "radio_button_unchecked");
+const workflowLabel = (status) => ({
+  pending: "Pending", running: "Running", completed: "Completed",
+  completed_with_warnings: "Completed with warnings", failed: "Failed", skipped: "Skipped",
+}[status] || "Pending");
 
 const renderAnswer = (answer) => <ReactMarkdown
   remarkPlugins={[remarkGfm]}
@@ -37,6 +51,7 @@ function AICommandCenterPage() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState("");
   const [activeResponse, setActiveResponse] = useState(null);
+  const [workflow, setWorkflow] = useState(initialWorkflow);
   const requestSequence = useRef(0);
 
   const submitQuestion = async (event) => {
@@ -49,24 +64,26 @@ function AICommandCenterPage() {
     setConversation((items) => [...items, { type: "question", message }]);
     setQuestion("");
     setIsLoading(true);
+    setWorkflow(AGENT_NAMES.map((agent) => ({ agent, status: agent === "Orchestrator Agent" ? "running" : "pending" })));
     try {
       const payload = await askPerformIqAi(message, conversation);
       if (sequence === requestSequence.current) {
         setConversation((items) => [...items, { type: "response", requestId: payload.metadata?.requestId, payload }]);
         setActiveResponse(payload);
+        setWorkflow(payload.metadata?.actualAgents?.length ? payload.metadata.actualAgents : initialWorkflow);
       }
     } catch (requestError) {
-      setError(requestError.message || "AI analysis is currently unavailable.");
+      if (sequence === requestSequence.current) {
+        setError(requestError.message || "AI analysis is currently unavailable.");
+        setWorkflow(AGENT_NAMES.map((agent) => ({ agent, status: agent === "Orchestrator Agent" ? "failed" : "skipped", skipReason: "The request did not return an execution result." })));
+      }
     } finally {
-      setIsLoading(false);
+      if (sequence === requestSequence.current) setIsLoading(false);
     }
   };
 
   const latest = activeResponse;
-  const executedAgents = latest?.metadata?.actualAgents || [];
-  const workflowAgents = executedAgents.length
-    ? [{ agent: "Orchestrator Agent", status: "completed" }, ...executedAgents, { agent: "Executive Insight Agent", status: "completed" }]
-    : (latest?.agentsUsed || ["Orchestrator Agent", "Specialist agents", "Data Analyst Agent", "Executive Insight Agent"]).map((agent) => ({ agent, status: "completed" }));
+  const workflowAgents = workflow;
 
   return <section className="ai-command-page px-4 pb-10 pt-5 sm:px-6 lg:px-8">
     <div className="ai-command-hero">
@@ -86,7 +103,7 @@ function AICommandCenterPage() {
       </div>
       <aside className="ai-side-panel">
         <div className="ai-side-card"><p className="ai-section-kicker">Suggested questions</p><div className="ai-prompt-list">{EXAMPLES.map((prompt) => <button key={prompt} type="button" onClick={() => setQuestion(prompt)}>{prompt}<span className="material-symbols-outlined">north_east</span></button>)}</div></div>
-        <div className="ai-side-card"><p className="ai-section-kicker">Agent workflow</p><div className="ai-agent-flow">{workflowAgents.map(({ agent, status }, index) => <div key={agent} className={status === "completed" ? "ai-agent-complete" : ""}><span className="material-symbols-outlined">{status === "completed" ? "check_circle" : "error_outline"}</span><span>{agent}</span>{index < workflowAgents.length - 1 && <i />}</div>)}</div></div>
+        <div className="ai-side-card"><p className="ai-section-kicker">Agent workflow</p><div className="ai-agent-flow">{workflowAgents.map(({ agent, status, skipReason, warningReason }, index) => <div key={agent} className={`ai-agent-status ai-agent-status-${status}`} title={warningReason || skipReason || workflowLabel(status)}><span className={`material-symbols-outlined ${status === "running" ? "ai-agent-spinning" : ""}`} aria-label={workflowLabel(status)}>{workflowIcon(status)}</span><span>{agent}<small>{workflowLabel(status)}{warningReason ? ` · ${warningReason}` : skipReason ? ` · ${skipReason}` : ""}</small></span>{index < workflowAgents.length - 1 && <i />}</div>)}</div></div>
         {latest && <div className="ai-side-card"><p className="ai-section-kicker">Key insights</p><ul className="ai-insight-list">{(latest.insights || []).slice(0, 4).map((insight) => <li key={insight}>{insight}</li>)}</ul><p className="ai-section-kicker ai-recommendation-title">Recommended actions</p><ul className="ai-insight-list">{(latest.recommendations || []).map((recommendation) => <li key={recommendation}>{recommendation}</li>)}</ul></div>}
       </aside>
     </div>

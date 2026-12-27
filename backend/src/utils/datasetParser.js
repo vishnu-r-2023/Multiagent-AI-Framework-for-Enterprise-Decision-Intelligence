@@ -63,7 +63,10 @@ const scoreWorksheetRows = (rows) => {
 };
 
 const toNumber = (value) => {
-  const parsed = Number(String(value ?? "").replace(/[^0-9.-]/g, ""));
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  const normalized = String(value ?? "").trim().replace(/[,$£€₹\s]/g, "");
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(normalized)) return null;
+  const parsed = Number(normalized);
   return Number.isFinite(parsed) ? parsed : null;
 };
 
@@ -267,7 +270,7 @@ export const normalizeRowsToEmployees = (rows) => {
   }
 
   const employees = [];
-  let invalidRows = 0;
+  const invalidRowDetails = [];
 
   rows.forEach((row, index) => {
     if (isRowEmpty(row, headerMap)) {
@@ -325,7 +328,16 @@ export const normalizeRowsToEmployees = (rows) => {
       attrition !== null;
 
     if (!isValid) {
-      invalidRows += 1;
+      const rowIssues = [];
+      if (!employeeId) rowIssues.push("Employee_ID is blank");
+      if (!department || department === "Unassigned") rowIssues.push("Department is blank");
+      if (!jobRole) rowIssues.push("JobRole is blank");
+      if (age === null) rowIssues.push("Age is blank or not numeric");
+      if (monthlyIncome === null) rowIssues.push("MonthlyIncome is blank or not numeric");
+      if (performanceRating === null) rowIssues.push("PerformanceRating is blank or not numeric");
+      if (jobSatisfaction === null) rowIssues.push("JobSatisfaction is blank or not numeric");
+      if (attrition === null) rowIssues.push("Attrition must be Yes/No or true/false");
+      invalidRowDetails.push({ rowNumber: index + 2, issues: rowIssues });
       return;
     }
 
@@ -363,24 +375,24 @@ export const normalizeRowsToEmployees = (rows) => {
     });
   });
 
+  const invalidRowIssues = invalidRowDetails.length
+    ? [
+        `${invalidRowDetails.length} row${invalidRowDetails.length > 1 ? "s were" : " was"} rejected because required values are missing or invalid.`,
+        ...invalidRowDetails.slice(0, 20).map(({ rowNumber, issues }) => `Row ${rowNumber}: ${issues.join("; ")}.`),
+        ...(invalidRowDetails.length > 20 ? [`${invalidRowDetails.length - 20} additional invalid row(s) omitted from this report.`] : []),
+      ]
+    : [];
+
   if (!employees.length) {
     return {
       employees: [],
       previewRows: mapPreviewRows(rows, headerMap),
-      issues: [
-        "No valid rows were found after validation.",
-        "Ensure numeric fields contain numbers and Attrition values are Yes/No.",
-      ],
+      issues: ["No valid rows were found after validation.", ...invalidRowIssues],
       blocking: true,
     };
   }
 
-  const issues = [];
-  if (invalidRows > 0) {
-    issues.push(
-      `${invalidRows} row${invalidRows > 1 ? "s were" : " was"} skipped because of missing or invalid values.`
-    );
-  }
+  const issues = invalidRowIssues;
 
   return {
     employees,

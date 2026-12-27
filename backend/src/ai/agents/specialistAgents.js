@@ -3,6 +3,7 @@ import {
   analyzeHrQuestion,
   analyzeMarketingQuestion,
   analyzeOperationsQuestion,
+  assessDepartmentAttention,
   assessCrossDomainPriorities,
   analyzeSalesQuestion,
   compareEmployeeAndSales,
@@ -87,20 +88,27 @@ export function runOperationsAgent(context, message = "", _requestTrace = null) 
 }
 
 export function runDataAnalystAgent(context, agentResults = [], message = "", _requestTrace = null) {
-  const hr = getEmployeeStatistics(context);
-  const sales = getSalesSummary(context);
-  const finance = getFinanceSummary(context);
-  const marketing = getMarketingSummary(context);
-  const operations = getOperationsSummary(context);
-  const comparison = compareEmployeeAndSales(context, hr, sales);
-  const priorities = assessCrossDomainPriorities(context, {
-    hr,
-    sales,
-    finance,
-    marketing,
-    operations,
+  const summaries = {
+    hr: getEmployeeStatistics(context),
+    sales: getSalesSummary(context),
+    finance: getFinanceSummary(context),
+    marketing: getMarketingSummary(context),
+    operations: getOperationsSummary(context),
+  };
+  const agentDomains = { "HR Agent": "hr", "Sales Agent": "sales", "Finance Agent": "finance", "Marketing Agent": "marketing", "Operations Agent": "operations" };
+  agentResults.filter((finding) => finding?.status === "failed").forEach((finding) => {
+    const domain = agentDomains[finding.agent];
+    if (domain) summaries[domain] = { available: false, message: finding.unsupportedReason || `${finding.agent} failed to produce verified evidence.` };
   });
+  const comparison = compareEmployeeAndSales(context, summaries.hr, summaries.sales);
+  const priorities = assessCrossDomainPriorities(context, summaries);
+  const departmentPriorities = assessDepartmentAttention(context, summaries);
   const findings = [];
+  const domainLabels = { hr: "HR", sales: "Sales", finance: "Finance", marketing: "Marketing", operations: "Operations" };
+  for (const [key, summary] of Object.entries(summaries)) {
+    if (summary?.available) findings.push(`${domainLabels[key]} analytics completed from ${summary.recordCount ?? summary.observedEmployeeCount ?? "available"} source records.`);
+    else findings.push(`${domainLabels[key]} data unavailable: ${summary?.message || "No supported records are available."}`);
+  }
   if (priorities.available) {
     findings.push(...priorities.signals.map((signal) => signal.evidence));
   }
@@ -114,5 +122,12 @@ export function runDataAnalystAgent(context, agentResults = [], message = "", _r
     findings.push(comparison.message);
   }
 
-  return { agent: "Data Analyst Agent", available: true, canAnswer: true, findings, data: { comparison, priorities }, evidence: priorities.signals, caveats: [priorities.limitation] };
+  const available = Object.values(summaries).some((summary) => summary?.available);
+  return {
+    agent: "Data Analyst Agent", available, canAnswer: available, findings,
+    data: { summaries, comparison, priorities, departmentPriorities },
+    evidence: priorities.available ? priorities.signals : [],
+    caveats: [priorities.limitation, "Domain metrics use their source table's grain; HR employee-month events are not employee counts."].filter(Boolean),
+    missingData: Object.entries(summaries).filter(([, summary]) => !summary?.available).map(([key, summary]) => `${domainLabels[key]}: ${summary?.message || "unavailable"}`),
+  };
 }

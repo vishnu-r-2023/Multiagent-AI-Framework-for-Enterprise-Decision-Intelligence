@@ -7,6 +7,7 @@ function DatasetUploadPage() {
   const fileInputRef = useRef(null);
   const [isDragging, setIsDragging] = useState(false);
   const [uploadStatus, setUploadStatus] = useState(null);
+  const [uploadAttempts, setUploadAttempts] = useState([]);
   const [datasetStatus, setDatasetStatus] = useState(null);
   const [isSwitchingDatasetId, setIsSwitchingDatasetId] = useState("");
   const [isRemovingDatasetId, setIsRemovingDatasetId] = useState("");
@@ -23,6 +24,10 @@ function DatasetUploadPage() {
     switchDataset,
     removeDataset,
   } = useAnalytics();
+  const uploadAttempt = uploadAttempts.at(-1) || null;
+  const activeDatasetNotes = validationMessages.filter(
+    (message) => !String(message).includes("StartPeriod and EndPeriod are not applicable to non-temporal table")
+  );
 
   const previewColumns = useMemo(
     () => Object.keys(previewRows[0] || REQUIRED_DATASET_FIELDS.reduce((acc, field) => ({ ...acc, [field]: "" }), {})),
@@ -34,19 +39,27 @@ function DatasetUploadPage() {
       return;
     }
 
+    const attemptId = `${Date.now()}-${file.name}`;
+    setUploadAttempts((attempts) => [...attempts, { id: attemptId, fileName: file.name, status: "uploading", issues: [] }]);
     const result = await importDataset(file);
 
     if (result.success) {
+      setUploadAttempts((attempts) => attempts.map((attempt) => attempt.id === attemptId
+        ? { ...attempt, status: "imported", issues: result.issues || [] }
+        : attempt));
       setUploadStatus({
         tone: "success",
-        message: `Dataset imported successfully with ${result.count} records across workbook sheets.`,
+        message: `${file.name} imported successfully with ${result.count} records across supported workbook tables.`,
       });
       return;
     }
 
+    setUploadAttempts((attempts) => attempts.map((attempt) => attempt.id === attemptId
+      ? { ...attempt, status: "rejected", issues: result.issues || [] }
+      : attempt));
     setUploadStatus({
       tone: "error",
-      message: result.issues[0] || "Dataset import failed. Please check your file.",
+      message: `${file.name} was not imported. ${result.issues[0] || "Please check the file."}`,
     });
   };
 
@@ -144,15 +157,26 @@ function DatasetUploadPage() {
             </div>
           ) : null}
 
-          {validationMessages.length > 0 && (
-            <div className="mt-4 space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-4">
-              <p className="text-sm font-semibold text-amber-800">Validation Messages</p>
-              <ul className="space-y-1 text-sm text-amber-700">
-                {validationMessages.map((message) => (
-                  <li key={message}>- {message}</li>
-                ))}
+          {uploadAttempts.filter((attempt) => attempt.issues.length > 0).map((attempt) => (
+            <div
+              key={attempt.id}
+              className={`mt-4 rounded-xl border px-4 py-3 ${attempt.status === "rejected" ? "border-rose-200 bg-rose-50" : "border-sky-200 bg-sky-50"}`}
+            >
+              <p className={`text-sm font-semibold ${attempt.status === "rejected" ? "text-rose-800" : "text-sky-800"}`}>
+                {attempt.status === "rejected" ? `Validation failed for ${attempt.fileName}` : `Import notes for ${attempt.fileName}`}
+              </p>
+              <ul className={`mt-1 space-y-1 text-sm ${attempt.status === "rejected" ? "text-rose-700" : "text-sky-700"}`}>
+                {attempt.issues.map((message, index) => <li key={`${attempt.id}-${index}`}>- {message}</li>)}
               </ul>
             </div>
+          ))}
+          {activeDatasetNotes.length > 0 && (
+            <details className="mt-4 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-800">
+              <summary className="cursor-pointer font-semibold">Active dataset notes ({activeDatasetNotes.length})</summary>
+              <ul className="mt-2 space-y-1 text-sky-700">
+                {activeDatasetNotes.map((message, index) => <li key={`active-${index}`}>- {message}</li>)}
+              </ul>
+            </details>
           )}
         </ChartPanel>
 
@@ -182,7 +206,7 @@ function DatasetUploadPage() {
           <div className="mt-5 rounded-2xl border border-slate-200 bg-slate-50 px-5 py-4 text-sm text-slate-600">
             <div className="space-y-1.5">
               <p>
-                <span className="font-semibold text-slate-900">Current Source:</span>{" "}
+                <span className="font-semibold text-slate-900">Currently Active Dataset:</span>{" "}
                 {datasetMeta.fileName}
               </p>
               <p>
@@ -199,6 +223,10 @@ function DatasetUploadPage() {
                 <span className="font-semibold text-slate-900">Uploaded At:</span>{" "}
                 {new Date(datasetMeta.uploadedAt).toLocaleString("en-US")}
               </p>
+              {uploadAttempt && <p>
+                <span className="font-semibold text-slate-900">Latest Upload Attempt:</span>{" "}
+                {uploadAttempt.fileName} ({uploadAttempt.status})
+              </p>}
             </div>
           </div>
           {datasetStatus ? (

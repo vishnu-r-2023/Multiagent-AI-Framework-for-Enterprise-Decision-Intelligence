@@ -51,7 +51,8 @@ const operationsRecordSchema = new mongoose.Schema(
   {
     operationsDate: { type: Date, required: true, index: true },
     department: { type: String, required: true, index: true },
-    processName: { type: String, required: true },
+    region: { type: String, default: "" },
+    processName: { type: String, default: null },
     shift: { type: String, default: "" },
     unitsPlanned: { type: Number, default: 0 },
     unitsProcessed: { type: Number, default: 0 },

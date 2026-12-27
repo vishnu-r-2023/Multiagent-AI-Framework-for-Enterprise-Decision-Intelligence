@@ -4,6 +4,8 @@ import { randomUUID } from "crypto";
 import { BusinessDataset } from "../models/BusinessDataset.js";
 import { Employee } from "../models/Employee.js";
 import { DatasetMeta } from "../models/DatasetMeta.js";
+import { NormalizedDatasetRecord } from "../models/NormalizedDatasetRecord.js";
+import { normalizedRecordsForStorage, persistValidatedDataset } from "../services/datasetImportService.js";
 import {
   makePreviewRowsFromEmployees,
   normalizeRowsToEmployees,
@@ -16,6 +18,10 @@ import {
   parseEnterpriseWorkbookBuffer,
   REQUIRED_ENTERPRISE_SHEETS,
 } from "../utils/enterpriseDatasetParser.js";
+import {
+  looksLikeNormalizedWorkbook,
+  normalizeNormalizedWorkbook,
+} from "../utils/normalizedDatasetParser.js";
 
 const router = express.Router();
 
@@ -43,6 +49,8 @@ const DEFAULT_META = {
     total: 0,
   },
 };
+
+const normalizeSheetName = (value) => String(value || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
 
 const getLegacyMetaKey = (userId) => `active:${userId}`;
 const getDatasetMetaKey = (userId, datasetId) => `dataset:${userId}:${datasetId}`;
@@ -118,6 +126,7 @@ const toClientFinanceRecord = (record) => ({
 const toClientOperationsRecord = (record) => ({
   operationsDate: record.operationsDate,
   department: record.department,
+  region: record.region,
   processName: record.processName,
   shift: record.shift,
   unitsPlanned: record.unitsPlanned,
@@ -159,6 +168,9 @@ const toClientMeta = (meta) => {
     uploadedAt: meta.uploadedAt || new Date().toISOString(),
     recordCount: Number(meta.recordCount || 0),
     source: meta.source || "uploaded",
+    schemaType: meta.schemaType || "legacy-v1",
+    periodStart: meta.periodStart || null,
+    periodEnd: meta.periodEnd || null,
     validationMessages: meta.validationMessages || [],
     isActive: Boolean(meta.isActive),
     sheetCounts: normalizeSheetCounts(meta.sheetCounts),
@@ -171,6 +183,9 @@ const toDatasetSummary = (meta) => ({
   uploadedAt: meta.uploadedAt || new Date().toISOString(),
   recordCount: Number(meta.recordCount || 0),
   source: meta.source || "uploaded",
+  schemaType: meta.schemaType || "legacy-v1",
+  periodStart: meta.periodStart || null,
+  periodEnd: meta.periodEnd || null,
   isActive: Boolean(meta.isActive),
   sheetCounts: normalizeSheetCounts(meta.sheetCounts),
 });
@@ -440,11 +455,18 @@ router.post("/dataset/upload", upload.single("file"), async (req, res, next) => 
 
     if (extension === "xlsx") {
       const workbook = await parseEnterpriseWorkbookBuffer(req.file.buffer, extension);
-      if (workbook && looksLikeEnterpriseWorkbook(workbook)) {
+      if (workbook && looksLikeNormalizedWorkbook(workbook)) {
+        parsed = {
+          ...normalizeNormalizedWorkbook(workbook),
+          source: "normalized-enterprise-workbook",
+        };
+      } else if (workbook && looksLikeEnterpriseWorkbook(workbook)) {
         parsed = {
           ...normalizeEnterpriseWorkbook(workbook),
           source: "enterprise-workbook",
         };
+        const unsupportedSheets = workbook.sheetNames.filter((sheet) => !REQUIRED_ENTERPRISE_SHEETS.some((required) => normalizeSheetName(sheet) === normalizeSheetName(required)));
+        if (unsupportedSheets.length) parsed.issues.push(`Unsupported worksheet(s) were not imported: ${unsupportedSheets.join(", ")}.`);
       }
     }
 
@@ -456,66 +478,46 @@ router.post("/dataset/upload", upload.single("file"), async (req, res, next) => 
     if (parsed.blocking) {
       return res.status(400).json({
         success: false,
-        issues: parsed.issues,
+        issues: [...(parsed.issues || []), ...(parsed.warnings || [])],
         previewRows: parsed.previewRows,
         count: 0,
       });
     }
 
-    const datasetId = randomUUID();
-
-    await DatasetMeta.updateMany(
-      {
-        ownerUserId: userId,
-        isActive: true,
+    const storage = {
+      getActiveDatasetId: async (ownerUserId) => (await DatasetMeta.findOne({ ownerUserId, isActive: true }).select("datasetId").lean())?.datasetId || null,
+      insertEmployees: (ownerUserId, datasetId, employees) => Employee.insertMany(employees.map((employee) => ({ ...employee, ownerUserId, datasetId })), { ordered: true }),
+      insertBusinessDataset: (ownerUserId, datasetId, payload) => {
+        const hasBusinessRecords = [payload.salesRecords, payload.marketingRecords, payload.financeRecords, payload.operationsRecords].some((records) => records?.length);
+        return hasBusinessRecords ? BusinessDataset.create({ ownerUserId, datasetId, salesRecords: payload.salesRecords, marketingRecords: payload.marketingRecords, financeRecords: payload.financeRecords, operationsRecords: payload.operationsRecords, sheetCounts: payload.sheetCounts }) : Promise.resolve();
       },
-      { $set: { isActive: false } }
-    );
-
-    await Employee.insertMany(
-      parsed.employees.map((employee) => ({
-        ...employee,
-        ownerUserId: userId,
-        datasetId,
-      })),
-      { ordered: false }
-    );
-
-    if (
-      parsed.salesRecords.length ||
-      parsed.marketingRecords.length ||
-      parsed.financeRecords.length ||
-      parsed.operationsRecords.length
-    ) {
-      await BusinessDataset.create({
-        ownerUserId: userId,
-        datasetId,
-        salesRecords: parsed.salesRecords,
-        marketingRecords: parsed.marketingRecords,
-        financeRecords: parsed.financeRecords,
-        operationsRecords: parsed.operationsRecords,
-        sheetCounts: parsed.sheetCounts,
-      });
-    }
-
-    await DatasetMeta.create({
-      key: getDatasetMetaKey(userId, datasetId),
-      ownerUserId: userId,
-      datasetId,
-      isActive: true,
-      fileName: req.file.originalname,
-      uploadedAt: new Date(),
-      recordCount: parsed.sheetCounts.total,
-      source: parsed.source || "uploaded",
-      validationMessages: parsed.issues,
-      sheetCounts: parsed.sheetCounts,
-    });
+      insertNormalizedTables: async (ownerUserId, datasetId, tables) => {
+        const records = normalizedRecordsForStorage(tables, ownerUserId, datasetId);
+        for (let offset = 0; offset < records.length; offset += 1000) await NormalizedDatasetRecord.insertMany(records.slice(offset, offset + 1000), { ordered: true });
+      },
+      createMetadata: (ownerUserId, datasetId, metadata) => DatasetMeta.create({ ...metadata, ownerUserId, datasetId, isActive: false, uploadedAt: new Date() }),
+      activateDataset: async (ownerUserId, datasetId) => {
+        await DatasetMeta.updateMany({ ownerUserId, isActive: true }, { $set: { isActive: false } });
+        await DatasetMeta.updateOne({ ownerUserId, datasetId }, { $set: { isActive: true } });
+      },
+      deleteDataset: (ownerUserId, datasetId) => Promise.all([
+        Employee.deleteMany({ ownerUserId, datasetId }),
+        BusinessDataset.deleteMany({ ownerUserId, datasetId }),
+        NormalizedDatasetRecord.deleteMany({ ownerUserId, datasetId }),
+        DatasetMeta.deleteMany({ ownerUserId, datasetId }),
+      ]),
+      restoreActiveDataset: async (ownerUserId, datasetId) => {
+        await DatasetMeta.updateMany({ ownerUserId, isActive: true }, { $set: { isActive: false } });
+        await DatasetMeta.updateOne({ ownerUserId, datasetId }, { $set: { isActive: true } });
+      },
+    };
+    await persistValidatedDataset(parsed, { userId, fileName: req.file.originalname, metaKey: getDatasetMetaKey }, storage);
 
     const state = await getAnalyticsState(userId);
 
     res.json({
       success: true,
-      issues: parsed.issues,
+      issues: [...(parsed.issues || []), ...(parsed.warnings || [])],
       count: state.datasetMeta.recordCount,
       ...buildResponsePayload(state),
     });
@@ -601,6 +603,10 @@ const deleteDatasetById = async (userId, datasetId) => {
       datasetId,
     }),
     BusinessDataset.deleteMany({
+      ownerUserId: userId,
+      datasetId,
+    }),
+    NormalizedDatasetRecord.deleteMany({
       ownerUserId: userId,
       datasetId,
     }),

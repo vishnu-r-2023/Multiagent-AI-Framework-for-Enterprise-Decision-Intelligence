@@ -19,9 +19,9 @@
 [PASS] Test 16: Subjective employee ranking uses a transparent proxy and limitation
 [PASS] Test 16: Monthly sales question returns the verified month instead of an employee ranking
 [PASS] Test 17: Ambiguous performance wording remains a clarification instead of a guessed domain
-[PASS] Test 18: Broad management questions use cross-domain prioritization
+[PASS] Test 18: risk, department attention, and executive summary receive distinct routes
 [PASS] Test 19: Cross-domain priorities expose benchmark evidence without a composite score
-[PASS] Test 20: Single-domain prioritization still runs the cross-domain analyst contract
+[PASS] Test 20: Department prioritization still runs the cross-domain analyst contract when only HR data exists
 [PASS] Test 21: Cross-domain response states when evidence cannot select one priority
 [PASS] Test 22: Risk evidence does not treat equal zero defect rates as an adverse signal
 [PASS] Test 23: Cross-domain risk selection does not rank incompatible relative differences against a threshold breach

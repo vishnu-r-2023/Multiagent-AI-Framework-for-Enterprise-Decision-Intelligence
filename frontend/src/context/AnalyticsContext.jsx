@@ -29,6 +29,17 @@ const average = (items, selector) => {
   return items.reduce((sum, item) => sum + selector(item), 0) / items.length;
 };
 
+const latestEmployeeSnapshots = (items) => {
+  const latest = new Map();
+  items.forEach((employee) => {
+    const key = String(employee.employeeId || "").trim();
+    if (!key) return;
+    const current = latest.get(key);
+    if (!current || new Date(employee.recordDate || 0) >= new Date(current.recordDate || 0)) latest.set(key, employee);
+  });
+  return [...latest.values()];
+};
+
 const percent = (value) => `${value.toFixed(1)}%`;
 
 const currency = (value) =>
@@ -279,7 +290,7 @@ export function AnalyticsProvider({ children }) {
     const keyword = searchQuery.trim().toLowerCase();
     const cutoffTimestamp = Date.now() - getDateRangeDays(dateRange) * DAY_IN_MS;
 
-    return employees.filter((employee) => {
+    const matchingEmployees = employees.filter((employee) => {
       const matchesDepartment =
         departmentFilter === "All Departments" || employee.department === departmentFilter;
 
@@ -293,6 +304,7 @@ export function AnalyticsProvider({ children }) {
 
       return matchesKeyword(employee, ["employeeId", "department", "jobRole"], keyword);
     });
+    return latestEmployeeSnapshots(matchingEmployees);
   }, [dateRange, departmentFilter, employees, searchQuery]);
 
   const filteredSalesRecords = useMemo(() => {
@@ -360,19 +372,21 @@ export function AnalyticsProvider({ children }) {
     });
   }, [dateRange, departmentFilter, operationsRecords, searchQuery]);
 
+  const baselineEmployees = useMemo(() => latestEmployeeSnapshots(employees), [employees]);
+
   const baselineMetrics = useMemo(
     () => ({
-      totalEmployees: employees.length,
+      totalEmployees: baselineEmployees.length,
       attritionRate:
-        employees.length === 0
+        baselineEmployees.length === 0
           ? 0
-          : (employees.filter((employee) => employee.attrition).length / employees.length) * 100,
-      averageSalary: average(employees, (employee) => employee.monthlyIncome),
-      averageJobSatisfaction: average(employees, (employee) => employee.jobSatisfaction),
-      averagePerformanceRating: average(employees, (employee) => employee.performanceRating),
-      averageWorkLifeBalance: average(employees, (employee) => employee.workLifeBalance),
+          : (baselineEmployees.filter((employee) => employee.attrition).length / baselineEmployees.length) * 100,
+      averageSalary: average(baselineEmployees, (employee) => employee.monthlyIncome),
+      averageJobSatisfaction: average(baselineEmployees, (employee) => employee.jobSatisfaction),
+      averagePerformanceRating: average(baselineEmployees, (employee) => employee.performanceRating),
+      averageWorkLifeBalance: average(baselineEmployees, (employee) => employee.workLifeBalance),
     }),
-    [employees]
+    [baselineEmployees]
   );
 
   const currentMetrics = useMemo(
@@ -1617,10 +1631,6 @@ export function AnalyticsProvider({ children }) {
       };
     } catch (error) {
       const issues = error?.payload?.issues || [error.message || "Dataset import failed."];
-      if (Array.isArray(error?.payload?.previewRows)) {
-        setPreviewRows(error.payload.previewRows);
-      }
-      setValidationMessages(issues);
 
       return {
         success: false,
